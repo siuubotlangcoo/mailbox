@@ -1,0 +1,1638 @@
+-- PS99 Auto Booth v2 EN (Multi-Huge Queue | Auto Plaza & Claim | % RAP | Auto-Restock | 1h Auto-Hop | Auto-Save & Rejoin | Anti-AFK)
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+
+local unpackFn = table.unpack or unpack
+
+if not game:IsLoaded() then
+	pcall(function() game.Loaded:Wait() end)
+end
+
+local LocalPlayer = Players.LocalPlayer
+if not LocalPlayer then
+	Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+	LocalPlayer = Players.LocalPlayer
+end
+
+local globalEnv = (type(getgenv) == "function" and getgenv()) or _G
+if type(globalEnv.PS99_AutoBooth_Cleanup) == "function" then
+	pcall(globalEnv.PS99_AutoBooth_Cleanup)
+end
+
+local safeUsername = string.gsub(LocalPlayer.Name or "default", "[^%w_%-]", "_")
+
+local Cfg = {
+	DEFAULT_RAP_PCT = 90,
+	MIN_RAP_PCT = 1,
+	MAX_RAP_PCT = 500,
+	DEFAULT_HOP_MINUTES = 60,
+	MIN_HOP_MINUTES = 1,
+	MAX_HOP_MINUTES = 1440,
+	CONFIG_FILE = "PS99_AutoBooth_Config_" .. safeUsername .. ".json",
+	SCRIPT_WS_FILE = "PS99_AutoBooth_v1_EN.lua",
+	LIST_DELAY = 1.1,
+	POLL_INTERVAL = 1.5,
+	MAX_RESULTS = 45,
+	INVOKE_TIMEOUT = 10.0,
+	FILTER_TABS = {
+		{ key = "all", label = "All", short = "ALL", color = Color3.fromRGB(38, 166, 107), isCategory = true },
+		{ key = "huge", label = "Huge", short = "HUGE", color = Color3.fromRGB(232, 114, 46), isCategory = true },
+		{ key = "titanic", label = "Titanic", short = "TITAN", color = Color3.fromRGB(168, 86, 218), isCategory = true },
+		{ key = "normal", label = "Base", short = "BASE", color = Color3.fromRGB(82, 98, 122) },
+		{ key = "golden", label = "Golden", short = "GOLD", color = Color3.fromRGB(214, 156, 36) },
+		{ key = "rainbow", label = "Rainbow", short = "RB", color = Color3.fromRGB(52, 148, 224) },
+		{ key = "shiny", label = "Shiny", short = "SHINY", color = Color3.fromRGB(108, 174, 214) },
+		{ key = "shiny_golden", label = "Sh.Gold", short = "SH.G", color = Color3.fromRGB(228, 178, 62) },
+		{ key = "shiny_rainbow", label = "Sh.RB", short = "SH.RB", color = Color3.fromRGB(172, 88, 224) },
+	},
+	MUTATION_ORDER = { normal = 1, golden = 2, rainbow = 3, shiny = 4, shiny_golden = 5, shiny_rainbow = 6 },
+}
+
+local S = {
+	connections = {},
+	mutConnections = {},
+	activeThreads = {},
+	isDestroyed = false,
+	isRunning = false,
+	isScanning = false,
+	cancelRequested = false,
+	runThread = nil,
+	isMinimized = false,
+	settingsOpen = false,
+
+	skipEquipped = true,
+	antiAfkEnabled = true,
+	autoPlazaEnabled = true,
+	autoSaveEnabled = true,
+	autoResumeEnabled = true,
+	autoHopEnabled = true,
+	autoRejoinEnabled = true,
+	hopMinutes = 60,
+	wasRunning = false,
+	isInitializing = true,
+	isLoadingConfig = false,
+	pendingRestoreKeys = nil,
+
+	SaveMod = nil,
+	NetworkMod = nil,
+	PetItemMod = nil,
+	RAPCmdsMod = nil,
+	TradingPlazaCmdsMod = nil,
+	PlaceFileMod = nil,
+	FFlagsMod = nil,
+	PetDirectory = {},
+	PetNetMod = nil,
+
+	ownedPetsList = {},
+	petByLowerId = {},
+	statsByPetAndMut = {},
+	rapByPetAndMut = {},
+	dirOrderMap = {},
+	resultSlots = {},
+
+	selectedEntries = {},
+	selectedKeyMap = {},
+	selectedMutFilter = "all",
+	myBoothId = nil,
+	myListings = {},
+	myListingCount = 0,
+	cachedBoothMap = nil,
+	pendingListedUids = {},
+	prevListingIds = {},
+	prevDiamonds = 0,
+	lastSaleAt = os.clock(),
+	isHopping = false,
+	isRejoining = false,
+	failedJobIds = {},
+	soldCount = 0,
+	listedSessionCount = 0,
+	boothWakeSignal = false,
+}
+
+local UI = {}
+local F = {}
+
+function F.trackConn(conn)
+	if conn then table.insert(S.connections, conn) end
+	return conn
+end
+
+function F.trackThread(th)
+	for i = #S.activeThreads, 1, -1 do
+		if not S.activeThreads[i] or coroutine.status(S.activeThreads[i]) == "dead" then
+			table.remove(S.activeThreads, i)
+		end
+	end
+	if th then table.insert(S.activeThreads, th) end
+	return th
+end
+
+function F.clearConnList(list)
+	for i = #list, 1, -1 do
+		local c = list[i]
+		if c and c.Connected then c:Disconnect() end
+		list[i] = nil
+	end
+end
+
+function F.tweenProp(inst, props, dur)
+	if not inst or not inst.Parent then return nil end
+	local ok, tw = pcall(function()
+		local t = TweenService:Create(inst, TweenInfo.new(dur or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props)
+		t:Play()
+		return t
+	end)
+	return ok and tw or nil
+end
+
+function F.isValidFiniteNumber(n)
+	return type(n) == "number" and n == n and math.abs(n) ~= math.huge
+end
+
+function F.trimString(str)
+	if type(str) ~= "string" then return "" end
+	return string.match(string.gsub(str, "%c", ""), "^%s*(.-)%s*$") or ""
+end
+
+function F.formatNumber(n)
+	if not F.isValidFiniteNumber(n) then return "0" end
+	local s = tostring(math.abs(math.floor(n)))
+	while true do
+		local k
+		s, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+		if k == 0 then break end
+	end
+	return (n < 0 and "-" or "") .. s
+end
+
+function F.formatCompact(n)
+	if not F.isValidFiniteNumber(n) then return "0" end
+	local a = math.abs(n)
+	if a >= 1e9 then return string.format("%.2fB", n / 1e9)
+	elseif a >= 1e6 then return string.format("%.2fM", n / 1e6)
+	elseif a >= 1e3 then return string.format("%.1fK", n / 1e3) end
+	return F.formatNumber(n)
+end
+
+function F.normalizeAssetId(raw)
+	if type(raw) == "number" and F.isValidFiniteNumber(raw) and raw > 0 then
+		return "rbxassetid://" .. tostring(math.floor(raw))
+	end
+	if type(raw) == "string" and raw ~= "" then
+		if string.find(raw, "://", 1, true) then return raw end
+		if string.match(raw, "^%d+$") then return "rbxassetid://" .. raw end
+	end
+	return ""
+end
+
+function F.callWithTimeout(fn, timeoutSec, ...)
+	if type(fn) ~= "function" then return false, "not_a_function", false, nil end
+	local args = { ... }
+	local argCount = select("#", ...)
+	local done, ok, r1, r2 = false, false, nil, nil
+	local th = task.spawn(function()
+		ok, r1, r2 = pcall(fn, unpackFn(args, 1, argCount))
+		done = true
+	end)
+	local deadline = os.clock() + (timeoutSec or 5.0)
+	while not done and os.clock() < deadline do
+		if S.isDestroyed then break end
+		task.wait()
+	end
+	if not done then
+		if coroutine.status(th) ~= "dead" then pcall(task.cancel, th) end
+		return false, "Timeout", true, nil
+	end
+	return ok, r1, false, r2
+end
+
+function F.safeRequire(inst)
+	if not inst or not inst:IsA("ModuleScript") then return nil end
+	local ok, mod = pcall(require, inst)
+	if ok and type(mod) == "table" then return mod end
+	return nil
+end
+
+function F.initModules()
+	local lib = ReplicatedStorage:FindFirstChild("Library") or ReplicatedStorage:WaitForChild("Library", 5)
+	if not lib then return end
+	local client = lib:FindFirstChild("Client")
+	local items = lib:FindFirstChild("Items")
+	local modules = lib:FindFirstChild("Modules")
+
+	S.SaveMod = client and F.safeRequire(client:FindFirstChild("Save"))
+	S.NetworkMod = client and F.safeRequire(client:FindFirstChild("Network"))
+	S.RAPCmdsMod = client and F.safeRequire(client:FindFirstChild("RAPCmds"))
+	S.TradingPlazaCmdsMod = client and F.safeRequire(client:FindFirstChild("TradingPlazaCmds"))
+	S.FFlagsMod = client and F.safeRequire(client:FindFirstChild("FFlags"))
+	S.PetNetMod = client and F.safeRequire(client:FindFirstChild("PetNetworking"))
+	S.PetItemMod = items and F.safeRequire(items:FindFirstChild("PetItem"))
+	S.PlaceFileMod = modules and F.safeRequire(modules:FindFirstChild("PlaceFile"))
+
+	local dir = lib:FindFirstChild("Directory")
+	local dirMod = dir and F.safeRequire(dir)
+	if type(dirMod) == "table" and type(dirMod.Pets) == "table" then
+		S.PetDirectory = dirMod.Pets
+	elseif dir and dir:FindFirstChild("Pets") then
+		S.PetDirectory = F.safeRequire(dir:FindFirstChild("Pets")) or {}
+	end
+end
+
+function F.getSave()
+	if type(S.SaveMod) == "table" and type(S.SaveMod.Get) == "function" then
+		local ok, res = pcall(S.SaveMod.Get)
+		if ok and type(res) == "table" and type(rawget(res, "Inventory")) == "table" then
+			return res
+		end
+	end
+	return nil
+end
+
+function F.getDiamonds()
+	local save = F.getSave()
+	local curr = save and rawget(save, "Inventory") and rawget(save.Inventory, "Currency")
+	if type(curr) ~= "table" then return 0 end
+	for _, it in pairs(curr) do
+		if type(it) == "table" and rawget(it, "id") == "Diamonds" then
+			return tonumber(rawget(it, "_am")) or 0
+		end
+	end
+	return 0
+end
+
+function F.getMaxBoothSlots()
+	local save = F.getSave()
+	local mySlots = (save and tonumber(rawget(save, "BoothSlots"))) or 4
+	local cap = 25
+	if type(S.FFlagsMod) == "table" and type(S.FFlagsMod.Get) == "function" and type(S.FFlagsMod.Keys) == "table" then
+		local ok, v = pcall(S.FFlagsMod.Get, S.FFlagsMod.Keys.BoothMaxSlots)
+		if ok and F.isValidFiniteNumber(v) then
+			cap = math.clamp(math.floor(v), 4, 100)
+		end
+	end
+	return math.min(mySlots, cap)
+end
+
+function F.getEquippedSet(save)
+	local eq = {}
+	if type(S.PetNetMod) == "table" and type(S.PetNetMod.EquippedPets) == "function" then
+		local ok, res = pcall(S.PetNetMod.EquippedPets)
+		if ok and type(res) == "table" then
+			for k, v in pairs(res) do
+				if type(k) == "string" then eq[k] = true
+				elseif type(v) == "table" and type(v.uid) == "string" then eq[v.uid] = true end
+			end
+		end
+	end
+	local eqMap = save and rawget(save, "EquippedPets")
+	if type(eqMap) == "table" then
+		for _, uid in pairs(eqMap) do
+			if type(uid) == "string" then eq[uid] = true end
+		end
+	end
+	return eq
+end
+
+function F.getItemMutKey(item)
+	local pt = rawget(item, "pt")
+	local sh = (rawget(item, "sh") == true)
+	if pt == 2 and sh then return "shiny_rainbow"
+	elseif pt == 1 and sh then return "shiny_golden"
+	elseif sh then return "shiny"
+	elseif pt == 2 then return "rainbow"
+	elseif pt == 1 then return "golden" end
+	return "normal"
+end
+
+function F.isStackUntradeable(item, pet)
+	if rawget(item, "_lk") == true or rawget(item, "lk") == true then return true end
+	local to = rawget(item, "_to")
+	if to == false then return true end
+	if to ~= true and pet and pet.isDirUntradeable then return true end
+	local uq = rawget(item, "_uq")
+	if type(uq) == "table" then
+		local tul = rawget(uq, "_tul")
+		if type(tul) == "number" and tul > workspace:GetServerTimeNow() then return true end
+	end
+	return false
+end
+
+function F.ensurePetRecord(petId)
+	local lowerId = string.lower(petId)
+	if S.petByLowerId[lowerId] then return S.petByLowerId[lowerId] end
+	local dir = type(S.PetDirectory) == "table" and rawget(S.PetDirectory, petId) or nil
+	local displayName, thumb, goldThumb, power = petId, "", "", 0
+	local isHuge = (string.sub(petId, 1, 5) == "Huge ")
+	local isTitanic = (string.sub(petId, 1, 8) == "Titanic ") or (string.sub(petId, 1, 11) == "Gargantuan ")
+	local isDirUntradeable = false
+	if type(dir) == "table" then
+		if type(rawget(dir, "name")) == "string" then displayName = rawget(dir, "name") end
+		thumb = F.normalizeAssetId(rawget(dir, "thumbnail"))
+		goldThumb = F.normalizeAssetId(rawget(dir, "goldenThumbnail"))
+		if thumb == "" then thumb = goldThumb end
+		if goldThumb == "" then goldThumb = thumb end
+		if F.isValidFiniteNumber(rawget(dir, "power")) then power = rawget(dir, "power") end
+		if rawget(dir, "huge") == true then isHuge = true end
+		if rawget(dir, "titanic") == true or rawget(dir, "gargantuan") == true then isTitanic = true end
+		if rawget(dir, "tradable") == false then isDirUntradeable = true end
+	end
+	local rec = {
+		petId = petId, lowerId = lowerId, displayName = displayName, lowerName = string.lower(displayName),
+		searchBlob = string.lower(displayName .. " " .. petId), thumbnail = thumb, goldenThumbnail = goldThumb,
+		power = power, isHuge = isHuge, isTitanic = isTitanic, isHugeOrTitanic = (isHuge or isTitanic),
+		isDirUntradeable = isDirUntradeable,
+	}
+	S.petByLowerId[lowerId] = rec
+	return rec
+end
+
+function F.getPetRAP(uid)
+	if type(S.PetItemMod) == "table" and type(S.PetItemMod.Get) == "function" then
+		local ok, obj = pcall(S.PetItemMod.Get, S.PetItemMod, uid)
+		if ok and obj and type(obj.GetRAP) == "function" then
+			local okR, r = pcall(obj.GetRAP, obj)
+			if okR and F.isValidFiniteNumber(r) and r > 0 then return r end
+		end
+	end
+	return 0
+end
+
+function F.getMutationMeta(mutKey)
+	for _, entry in ipairs(Cfg.FILTER_TABS) do
+		if entry.key == mutKey then return entry end
+	end
+	return Cfg.FILTER_TABS[4]
+end
+
+function F.getSanitizedPct()
+	local cleaned = string.gsub(UI.PctBox.Text or "", "[^%d%.]", "")
+	local n = tonumber(cleaned)
+	if not n or not F.isValidFiniteNumber(n) or n <= 0 then return Cfg.DEFAULT_RAP_PCT end
+	return math.clamp(n, Cfg.MIN_RAP_PCT, Cfg.MAX_RAP_PCT)
+end
+
+function F.calcBoothPrice(rap)
+	if not F.isValidFiniteNumber(rap) or rap <= 0 then return 0 end
+	local pct = F.getSanitizedPct()
+	return math.max(1, math.floor(rap * (pct / 100)))
+end
+
+function F.refreshInventory()
+	S.ownedPetsList, S.statsByPetAndMut, S.rapByPetAndMut = {}, {}, {}
+	local save = F.getSave()
+	local invPets = save and rawget(save, "Inventory") and rawget(save.Inventory, "Pet")
+	if type(invPets) ~= "table" then return false, 0 end
+
+	local eqSet = F.getEquippedSet(save)
+	local seenLower = {}
+	local totalAvail = 0
+	for uid, item in pairs(invPets) do
+		if type(uid) == "string" and type(item) == "table" then
+			local id = rawget(item, "id")
+			if type(id) == "string" and id ~= "" then
+				local pet = F.ensurePetRecord(id)
+				if pet.isHugeOrTitanic and not F.isStackUntradeable(item, pet) then
+					local mutKey = F.getItemMutKey(item)
+					local am = tonumber(rawget(item, "_am")) or 1
+					local isEq = (eqSet[uid] == true) or (rawget(item, "_eq") == true)
+					local petMap = S.statsByPetAndMut[pet.lowerId]
+					if not petMap then petMap = {}; S.statsByPetAndMut[pet.lowerId] = petMap end
+					local st = petMap[mutKey]
+					if not st then st = { avail = 0, eq = 0, total = 0 }; petMap[mutKey] = st end
+					st.total = st.total + am
+					if isEq then
+						st.eq = st.eq + am
+						if not S.skipEquipped then st.avail = st.avail + am; totalAvail = totalAvail + am end
+					else
+						st.avail = st.avail + am
+						totalAvail = totalAvail + am
+					end
+					if not seenLower[pet.lowerId] then
+						seenLower[pet.lowerId] = true
+						table.insert(S.ownedPetsList, pet)
+					end
+					S.rapByPetAndMut[pet.lowerId] = S.rapByPetAndMut[pet.lowerId] or {}
+					if not S.rapByPetAndMut[pet.lowerId][mutKey] then
+						local r = F.getPetRAP(uid)
+						if r > 0 then S.rapByPetAndMut[pet.lowerId][mutKey] = r end
+					end
+				end
+			end
+		end
+	end
+	table.sort(S.ownedPetsList, function(a, b)
+		if a.isTitanic ~= b.isTitanic then return a.isTitanic end
+		local ma = S.statsByPetAndMut[a.lowerId]
+		local mb = S.statsByPetAndMut[b.lowerId]
+		return a.lowerName < b.lowerName
+	end)
+	return true, totalAvail
+end
+
+function F.invokeNet(name, ...)
+	local netFolder = ReplicatedStorage:FindFirstChild("Network")
+	local rf = netFolder and netFolder:FindFirstChild(name)
+	if rf and rf:IsA("RemoteFunction") then
+		local ok, res, to, err = F.callWithTimeout(rf.InvokeServer, Cfg.INVOKE_TIMEOUT, rf, ...)
+		if to then return false, "Timeout" end
+		if ok then return res == true, err or res end
+		return false, tostring(res)
+	end
+	if type(S.NetworkMod) == "table" and type(S.NetworkMod.Invoke) == "function" then
+		local ok, res, to, err = F.callWithTimeout(S.NetworkMod.Invoke, Cfg.INVOKE_TIMEOUT, name, ...)
+		if to then return false, "Timeout" end
+		if ok then return res == true, err or res end
+		return false, tostring(res)
+	end
+	return false, "Missing remote " .. tostring(name)
+end
+
+function F.isInTradingPlaza()
+	if type(S.PlaceFileMod) == "table" and S.PlaceFileMod.IsTradingPlaza == true then return true end
+	if type(S.TradingPlazaCmdsMod) == "table" and type(S.TradingPlazaCmdsMod.IsOnTradingPlaza) == "function" then
+		local ok, v = pcall(S.TradingPlazaCmdsMod.IsOnTradingPlaza)
+		if ok and v == true then return true end
+	end
+	return workspace:FindFirstChild("TradingPlaza") ~= nil
+end
+
+function F.findMyBoothInWorkspace()
+	local things = workspace:FindFirstChild("__THINGS")
+	local booths = things and things:FindFirstChild("Booths")
+	if not booths then return nil end
+	for _, b in ipairs(booths:GetChildren()) do
+		if b:GetAttribute("Owner") == LocalPlayer.UserId then return b end
+	end
+	return nil
+end
+
+local function applyBoothStatePacket(pkt)
+	local prevCount = S.myListingCount
+	local oldIds = S.prevListingIds or {}
+	local newIds = {}
+	S.myBoothId = rawget(pkt, "BoothID")
+	S.myListings, S.myListingCount = {}, 0
+	for lUid, lData in pairs(pkt.Listings) do
+		S.myListings[lUid] = lData
+		S.myListingCount = S.myListingCount + 1
+		newIds[lUid] = true
+	end
+	local curDiamonds = F.getDiamonds()
+	if prevCount > 0 and S.myListingCount < prevCount and not S.isClearingBooth then
+		local removedAny = false
+		for lUid in pairs(oldIds) do
+			if not newIds[lUid] then removedAny = true; break end
+		end
+		if removedAny and (curDiamonds > (S.prevDiamonds or 0) or S.isRunning) then
+			S.lastSaleAt = os.clock()
+			if curDiamonds > (S.prevDiamonds or 0) then
+				S.soldCount = S.soldCount + math.max(1, prevCount - S.myListingCount)
+			end
+		end
+	end
+	S.prevListingIds = newIds
+	S.prevDiamonds = curDiamonds
+end
+
+function F.syncBoothStateFromServer()
+	if type(S.cachedBoothMap) == "table" then
+		local pkt = S.cachedBoothMap[LocalPlayer] or S.cachedBoothMap[LocalPlayer.UserId]
+		if type(pkt) == "table" and type(rawget(pkt, "Listings")) == "table" then
+			applyBoothStatePacket(pkt)
+			return true
+		end
+		for _, pkt2 in pairs(S.cachedBoothMap) do
+			if type(pkt2) == "table" and type(rawget(pkt2, "Listings")) == "table" and (rawget(pkt2, "Player") == LocalPlayer or rawget(pkt2, "PlayerID") == LocalPlayer.UserId) then
+				applyBoothStatePacket(pkt2)
+				return true
+			end
+		end
+	end
+
+	local getUpv = (type(debug) == "table" and debug.getupvalues) or getupvalues
+	local debugInfo = type(debug) == "table" and debug.info or nil
+	if type(getUpv) == "function" and type(getgc) == "function" then
+		local okGc, fns = pcall(getgc, false)
+		if okGc and type(fns) == "table" then
+			for _, fn in ipairs(fns) do
+				if type(fn) == "function" then
+					local src = debugInfo and debugInfo(fn, "s") or ""
+					if src ~= "" and string.find(src, "BoothCmds", 1, true) then
+						local okU, ups = pcall(getUpv, fn)
+						if okU and type(ups) == "table" then
+							for _, v in pairs(ups) do
+								if type(v) == "table" then
+									if type(rawget(v, "Listings")) == "table" and (rawget(v, "Player") == LocalPlayer or rawget(v, "PlayerID") == LocalPlayer.UserId) then
+										applyBoothStatePacket(v)
+										return true
+									end
+									for _, pkt in pairs(v) do
+										if type(pkt) == "table" and type(rawget(pkt, "Listings")) == "table" and (rawget(pkt, "Player") == LocalPlayer or rawget(pkt, "PlayerID") == LocalPlayer.UserId) then
+											S.cachedBoothMap = v
+											applyBoothStatePacket(pkt)
+											return true
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
+function F.getSanitizedHopMinutes()
+	if not UI.HopMinBox then return S.hopMinutes end
+	local n = tonumber(F.trimString(UI.HopMinBox.Text))
+	if not n or not F.isValidFiniteNumber(n) then return S.hopMinutes or Cfg.DEFAULT_HOP_MINUTES end
+	return math.clamp(math.floor(n), Cfg.MIN_HOP_MINUTES, Cfg.MAX_HOP_MINUTES)
+end
+
+function F.getQueueOnTeleportFn()
+	if type(queue_on_teleport) == "function" then return queue_on_teleport end
+	if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
+	if type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then return fluxus.queue_on_teleport end
+	if type(queueonteleport) == "function" then return queueonteleport end
+	return nil
+end
+
+function F.saveConfig(force)
+	if S.isLoadingConfig then return false end
+	if not force and (not S.autoSaveEnabled or S.isInitializing) then return false end
+	if type(writefile) ~= "function" then return false end
+	local selKeys = {}
+	for _, entry in ipairs(S.selectedEntries) do
+		if entry and entry.pet and entry.mutKey then
+			table.insert(selKeys, { id = entry.pet.lowerId, mut = entry.mutKey })
+		end
+	end
+	if #selKeys == 0 and type(S.pendingRestoreKeys) == "table" and #S.pendingRestoreKeys > 0 then
+		selKeys = S.pendingRestoreKeys
+	end
+	local payload = {
+		autoSaveEnabled = S.autoSaveEnabled,
+		autoResumeEnabled = S.autoResumeEnabled,
+		autoHopEnabled = S.autoHopEnabled,
+		autoRejoinEnabled = S.autoRejoinEnabled,
+		hopMinutes = F.getSanitizedHopMinutes(),
+		pctText = UI.PctBox and F.trimString(UI.PctBox.Text) or tostring(Cfg.DEFAULT_RAP_PCT),
+		skipEquipped = S.skipEquipped,
+		antiAfkEnabled = S.antiAfkEnabled,
+		wasRunning = (S.isRunning == true) or (S.isInitializing and S.wasRunning == true),
+		selected = selKeys,
+	}
+	local ok, jsonStr = pcall(function() return HttpService:JSONEncode(payload) end)
+	if not ok or type(jsonStr) ~= "string" then return false end
+	local okW = pcall(writefile, Cfg.CONFIG_FILE, jsonStr)
+	return okW == true
+end
+
+function F.loadConfig()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return false end
+	local okEx, exists = pcall(isfile, Cfg.CONFIG_FILE)
+	if not okEx or not exists then return false end
+	local okR, raw = pcall(readfile, Cfg.CONFIG_FILE)
+	if not okR or type(raw) ~= "string" or raw == "" then return false end
+	local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
+	if not okD or type(data) ~= "table" then return false end
+
+	S.isLoadingConfig = true
+	if type(data.autoSaveEnabled) == "boolean" then S.autoSaveEnabled = data.autoSaveEnabled end
+	if type(data.autoResumeEnabled) == "boolean" then S.autoResumeEnabled = data.autoResumeEnabled end
+	if type(data.autoHopEnabled) == "boolean" then S.autoHopEnabled = data.autoHopEnabled end
+	if type(data.autoRejoinEnabled) == "boolean" then S.autoRejoinEnabled = data.autoRejoinEnabled end
+	if type(data.hopMinutes) == "number" then
+		S.hopMinutes = math.clamp(math.floor(data.hopMinutes), Cfg.MIN_HOP_MINUTES, Cfg.MAX_HOP_MINUTES)
+	end
+	if type(data.skipEquipped) == "boolean" then S.skipEquipped = data.skipEquipped end
+	if type(data.antiAfkEnabled) == "boolean" then S.antiAfkEnabled = data.antiAfkEnabled end
+	if type(data.wasRunning) == "boolean" then S.wasRunning = data.wasRunning end
+	if type(data.pctText) == "string" and UI.PctBox then UI.PctBox.Text = data.pctText end
+	if type(data.selected) == "table" then S.pendingRestoreKeys = data.selected end
+	S.isLoadingConfig = false
+	return true
+end
+
+function F.applyRestoredSelection()
+	if type(S.pendingRestoreKeys) ~= "table" then return end
+	S.selectedEntries, S.selectedKeyMap = {}, {}
+	for _, rec in ipairs(S.pendingRestoreKeys) do
+		if type(rec) == "table" and type(rec.id) == "string" and type(rec.mut) == "string" then
+			local pet = S.petByLowerId[string.lower(rec.id)]
+			if pet then
+				local key = pet.lowerId .. "::" .. rec.mut
+				if not S.selectedKeyMap[key] then
+					table.insert(S.selectedEntries, { pet = pet, mutKey = rec.mut, key = key })
+					S.selectedKeyMap[key] = #S.selectedEntries
+				end
+			end
+		end
+	end
+	S.pendingRestoreKeys = nil
+end
+
+function F.queueSelfForTeleport()
+	local qFn = F.getQueueOnTeleportFn()
+	if not qFn then return false end
+	if type(isfile) == "function" then
+		local okEx, exists = pcall(isfile, Cfg.SCRIPT_WS_FILE)
+		if okEx and exists then
+			local code = string.format("if not game:IsLoaded() then game.Loaded:Wait() end\nlocal p = game:GetService('Players')\nlocal lp = p.LocalPlayer or p:GetPropertyChangedSignal('LocalPlayer'):Wait()\nwhile not lp:FindFirstChildOfClass('PlayerGui') do task.wait(0.2) end\nwhile not workspace:FindFirstChild('__THINGS') do task.wait(0.3) end\ntask.wait(5)\nloadstring(readfile(%q))()", Cfg.SCRIPT_WS_FILE)
+			local okQ = pcall(qFn, code)
+			return okQ == true
+		end
+	end
+	return false
+end
+
+function F.httpGetJson(url)
+	local reqFn = (type(request) == "function" and request) or (type(http_request) == "function" and http_request) or (type(syn) == "table" and type(syn.request) == "function" and syn.request)
+	if reqFn then
+		local ok, res = pcall(reqFn, { Url = url, Method = "GET" })
+		if ok and type(res) == "table" and type(res.Body) == "string" and res.Body ~= "" then
+			local okD, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+			if okD and type(data) == "table" then return data end
+		end
+	end
+	local okG, body = pcall(function() return game:HttpGet(url) end)
+	if okG and type(body) == "string" and body ~= "" then
+		local okD, data = pcall(function() return HttpService:JSONDecode(body) end)
+		if okD and type(data) == "table" then return data end
+	end
+	return nil
+end
+
+function F.tryTeleportOnce(placeId, jobId)
+	local tpFailed, tpResult, tpMsg = false, nil, ""
+	local conn = TeleportService.TeleportInitFailed:Connect(function(plr, res, msg)
+		if plr == LocalPlayer then
+			tpFailed, tpResult, tpMsg = true, res, tostring(msg or res or "Failed")
+		end
+	end)
+
+	F.queueSelfForTeleport()
+	local okCall, errCall = pcall(function()
+		if jobId and jobId ~= "" then
+			TeleportService:TeleportToPlaceInstance(placeId, jobId, LocalPlayer)
+		else
+			TeleportService:Teleport(placeId, LocalPlayer)
+		end
+	end)
+
+	if not okCall then
+		if conn and conn.Connected then conn:Disconnect() end
+		return false, tostring(errCall), Enum.TeleportResult.Failure
+	end
+
+	local deadline = os.clock() + 10
+	while os.clock() < deadline and not tpFailed and not S.isDestroyed do
+		task.wait(0.25)
+	end
+	if conn and conn.Connected then conn:Disconnect() end
+
+	if tpFailed then
+		return false, tpMsg, tpResult
+	end
+	return true, "Teleporting", nil
+end
+
+function F.serverHop()
+	if S.isHopping then return false, "Already hopping..." end
+	S.isHopping = true
+	F.saveConfig(true)
+	F.setStatus("No sales after " .. tostring(F.getSanitizedHopMinutes()) .. "m -> Finding new server...", Color3.fromRGB(130, 200, 255))
+
+	local placeId = game.PlaceId
+	local curJob = game.JobId
+	local candidates = {}
+	for _, sortOrder in ipairs({ "Desc", "Asc" }) do
+		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&limit=100", placeId, sortOrder)
+		local data = F.httpGetJson(url)
+		if data and type(data.data) == "table" then
+			for _, srv in ipairs(data.data) do
+				if type(srv) == "table" and type(srv.id) == "string" and srv.id ~= "" and srv.id ~= curJob and not S.failedJobIds[srv.id] then
+					local playing = tonumber(srv.playing) or 0
+					local maxP = tonumber(srv.maxPlayers) or 0
+					if maxP > 0 and playing < maxP - 1 and playing >= 3 then
+						table.insert(candidates, { id = srv.id, playing = playing })
+					end
+				end
+			end
+		end
+		if #candidates > 0 then break end
+	end
+
+	table.sort(candidates, function(a, b) return a.playing > b.playing end)
+
+	local maxInstanceTries = math.min(8, #candidates)
+	for attempt = 1, maxInstanceTries do
+		if S.isDestroyed then S.isHopping = false return false, "Destroyed" end
+		local poolSize = math.min(10, #candidates)
+		if poolSize == 0 then break end
+		local pickIdx = math.random(1, poolSize)
+		local pick = table.remove(candidates, pickIdx)
+		if pick and pick.id then
+			F.setStatus(string.format("Hop attempt %d/%d -> server (%d players)...", attempt, maxInstanceTries, pick.playing), Color3.fromRGB(125, 225, 165))
+			local okTp, errTp, resTp = F.tryTeleportOnce(placeId, pick.id)
+			if okTp then
+				S.isHopping = false
+				return true
+			end
+			S.failedJobIds[pick.id] = true
+			local waitSec = (resTp == Enum.TeleportResult.Flooded) and 8 or 4
+			F.setStatus(string.format("Hop failed (%s) - trying another server in %ds...", tostring(errTp), waitSec), Color3.fromRGB(245, 165, 110))
+			task.wait(waitSec)
+		end
+	end
+
+	-- Fallback: Teleport random public server, retry up to 5 times
+	for fbAttempt = 1, 5 do
+		if S.isDestroyed then S.isHopping = false return false, "Destroyed" end
+		F.setStatus(string.format("Trying random Teleport %d/5...", fbAttempt), Color3.fromRGB(130, 200, 255))
+		local okFb, errFb, resFb = F.tryTeleportOnce(placeId, nil)
+		if okFb then
+			S.isHopping = false
+			return true
+		end
+		local waitSec = (resFb == Enum.TeleportResult.Flooded) and 10 or 5
+		F.setStatus(string.format("Teleport error (%s) - retrying in %ds...", tostring(errFb), waitSec), Color3.fromRGB(245, 165, 110))
+		task.wait(waitSec)
+	end
+
+	S.isHopping = false
+	return false, "Exhausted all Server Hop attempts"
+end
+
+function F.triggerAutoRejoin(reason)
+	if not S.autoRejoinEnabled or S.isRejoining or S.isDestroyed then return end
+	S.isRejoining = true
+	F.saveConfig(true)
+	F.setStatus("Disconnected (" .. tostring(reason or "Disconnect") .. ") -> Auto Rejoining...", Color3.fromRGB(245, 165, 110))
+	for attempt = 1, 20 do
+		if S.isDestroyed or not S.autoRejoinEnabled then break end
+		F.setStatus(string.format("Auto Rejoin attempt %d/20...", attempt), Color3.fromRGB(130, 200, 255))
+		local okRj = F.tryTeleportOnce(game.PlaceId, nil)
+		if okRj then
+			S.isRejoining = false
+			return
+		end
+		task.wait(6)
+	end
+	S.isRejoining = false
+end
+
+function F.claimBoothAndTeleport()
+	local existing = F.findMyBoothInWorkspace()
+	if existing then
+		local char = LocalPlayer.Character
+		if char then
+			pcall(function() char:PivotTo(existing:GetPivot() * CFrame.new(0, 3, -5)) end)
+		end
+		F.syncBoothStateFromServer()
+		return true, "Booth already claimed"
+	end
+
+	local plaza = workspace:FindFirstChild("TradingPlaza")
+	local spawns = plaza and plaza:FindFirstChild("BoothSpawns")
+	local char = LocalPlayer.Character
+	if spawns then
+		local list = spawns:GetChildren()
+		if #list > 0 then
+			local target = list[1]
+			if char and char.PrimaryPart then
+				local origin = char.PrimaryPart.Position
+				local bestD = math.huge
+				for _, sp in ipairs(list) do
+					local d = (sp:GetPivot().Position - origin).Magnitude
+					if d < bestD then bestD = d; target = sp end
+				end
+			end
+			if char then
+				pcall(function() char:PivotTo(target:GetPivot() * CFrame.new(0, 3, -5)) end)
+				task.wait(0.25)
+			end
+			local bid = target:GetAttribute("ID")
+			if bid then
+				local ok, err = F.invokeNet("Booths_ClaimBooth", bid)
+				if ok then
+					local netFolder = ReplicatedStorage:FindFirstChild("Network")
+					local wipe = netFolder and netFolder:FindFirstChild("Booths_WipeSavedListings")
+					if wipe and wipe:IsA("RemoteEvent") then pcall(function() wipe:FireServer() end) end
+					task.wait(0.25)
+					F.syncBoothStateFromServer()
+					return true, "Claimed Booth #" .. tostring(bid)
+				end
+			end
+		end
+	end
+
+	local okAny, errAny = F.invokeNet("Booths_ClaimAnyBooth")
+	if okAny then
+		task.wait(0.25)
+		F.syncBoothStateFromServer()
+		return true, "Booth claimed"
+	end
+	return false, tostring(errAny or "Failed to claim Booth")
+end
+
+-- Build UI
+do
+	local function mk(cls, parent, props, radius, strokeColor, pad)
+		local inst = Instance.new(cls)
+		if props then for k, v in pairs(props) do inst[k] = v end end
+		inst.Parent = parent
+		if radius then local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, radius); c.Parent = inst end
+		local st = nil
+		if strokeColor then
+			st = Instance.new("UIStroke"); st.Color = strokeColor; st.Thickness = 1; st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border; st.Parent = inst
+		end
+		if pad then
+			local p = Instance.new("UIPadding")
+			p.PaddingTop, p.PaddingBottom, p.PaddingLeft, p.PaddingRight = UDim.new(0, pad[1]), UDim.new(0, pad[2]), UDim.new(0, pad[3]), UDim.new(0, pad[4])
+			p.Parent = inst
+		end
+		return inst, st
+	end
+
+	local guiParent = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5)
+	if not guiParent and type(gethui) == "function" then
+		local ok, u = pcall(gethui)
+		if ok and u then guiParent = u end
+	end
+	local old = guiParent:FindFirstChild("PS99_AutoBooth_UI")
+	if old then old:Destroy() end
+
+	UI.ScreenGui = mk("ScreenGui", guiParent, { Name = "PS99_AutoBooth_UI", ResetOnSpawn = false, DisplayOrder = 999998, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
+	local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+	UI.winWidth, UI.winHeight, UI.headerHeight = math.min(436, math.max(330, vp.X - 24)), math.min(570, math.max(360, vp.Y - 24)), 40
+
+	UI.MainFrame = mk("Frame", UI.ScreenGui, {
+		Name = "MainFrame", Size = UDim2.fromOffset(UI.winWidth, UI.winHeight),
+		Position = UDim2.fromOffset(math.floor((vp.X - UI.winWidth) * 0.5) + 460 > vp.X and 20 or math.floor((vp.X - UI.winWidth) * 0.5), math.floor((vp.Y - UI.winHeight) * 0.5)),
+		BackgroundColor3 = Color3.fromRGB(16, 20, 29), BorderSizePixel = 0, Active = true, ClipsDescendants = true,
+	}, 12, Color3.fromRGB(46, 58, 78))
+
+	UI.Header = mk("TextButton", UI.MainFrame, { Name = "Header", Size = UDim2.new(1, 0, 0, UI.headerHeight), BackgroundColor3 = Color3.fromRGB(22, 28, 40), BorderSizePixel = 0, Text = "", AutoButtonColor = false, Active = true, ZIndex = 2 })
+	UI.Title = mk("TextLabel", UI.Header, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -286, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "PS99 Auto Booth v2 (EN)", TextColor3 = Color3.fromRGB(240, 245, 252), TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 3 })
+	UI.SettingsBtn, UI.SettingsStroke = mk("TextButton", UI.Header, { Position = UDim2.new(1, -274, 0.5, -11), Size = UDim2.fromOffset(42, 22), BackgroundColor3 = Color3.fromRGB(38, 48, 68), Font = Enum.Font.GothamBold, Text = "⚙ Set", TextColor3 = Color3.fromRGB(215, 228, 248), TextSize = 10, AutoButtonColor = false, ZIndex = 4 }, 6, Color3.fromRGB(64, 82, 114))
+	UI.AfkBtn, UI.AfkStroke = mk("TextButton", UI.Header, { Position = UDim2.new(1, -228, 0.5, -11), Size = UDim2.fromOffset(58, 22), BackgroundColor3 = Color3.fromRGB(26, 78, 56), Font = Enum.Font.GothamBold, Text = "AFK: ON", TextColor3 = Color3.fromRGB(145, 240, 185), TextSize = 10, AutoButtonColor = false, ZIndex = 4 }, 6, Color3.fromRGB(48, 140, 96))
+	UI.BoothInfoLbl = mk("TextLabel", UI.Header, { Position = UDim2.new(1, -164, 0.5, -11), Size = UDim2.fromOffset(100, 22), BackgroundColor3 = Color3.fromRGB(26, 38, 56), Font = Enum.Font.GothamSemibold, Text = "Booth: 0/4", TextColor3 = Color3.fromRGB(115, 215, 255), TextSize = 11, ZIndex = 3 }, 6)
+	UI.MinBtn = mk("TextButton", UI.Header, { Position = UDim2.new(1, -58, 0.5, -11), Size = UDim2.fromOffset(24, 22), BackgroundColor3 = Color3.fromRGB(42, 52, 70), Font = Enum.Font.GothamBold, Text = "-", TextColor3 = Color3.fromRGB(235, 240, 248), TextSize = 15, ZIndex = 5 }, 6)
+	UI.CloseBtn = mk("TextButton", UI.Header, { Position = UDim2.new(1, -30, 0.5, -11), Size = UDim2.fromOffset(24, 22), BackgroundColor3 = Color3.fromRGB(185, 56, 68), Font = Enum.Font.GothamBold, Text = "X", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, ZIndex = 5 }, 6)
+
+	UI.Body = mk("ScrollingFrame", UI.MainFrame, { Position = UDim2.fromOffset(0, UI.headerHeight), Size = UDim2.new(1, 0, 1, -UI.headerHeight), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = Color3.fromRGB(76, 94, 122), ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 0) }, nil, nil, { 8, 8, 10, 10 })
+	local bodyLayout = mk("UIListLayout", UI.Body, { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6) })
+	F.trackConn(bodyLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		UI.Body.CanvasSize = UDim2.fromOffset(0, bodyLayout.AbsoluteContentSize.Y + 16)
+	end))
+
+	-- 1. Config row: % RAP + Auto Plaza + Eq toggle + Claim Booth
+	local cfgRow = mk("Frame", UI.Body, { LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
+	mk("TextLabel", cfgRow, { Size = UDim2.fromOffset(52, 30), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "% RAP:", TextColor3 = Color3.fromRGB(205, 215, 232), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left })
+	UI.PctBox = mk("TextBox", cfgRow, { Position = UDim2.fromOffset(54, 1), Size = UDim2.fromOffset(48, 28), BackgroundColor3 = Color3.fromRGB(12, 16, 23), Font = Enum.Font.GothamBold, PlaceholderText = "90", Text = "90", TextColor3 = Color3.fromRGB(125, 225, 165), TextSize = 12, ClearTextOnFocus = false }, 6, Color3.fromRGB(48, 60, 80))
+	UI.TeamToggleBtn = mk("TextButton", cfgRow, { Position = UDim2.fromOffset(108, 1), Size = UDim2.fromOffset(92, 28), BackgroundColor3 = Color3.fromRGB(42, 56, 78), Font = Enum.Font.GothamSemibold, Text = "Equipped: Skip", TextColor3 = Color3.fromRGB(228, 236, 248), TextSize = 10, AutoButtonColor = false }, 6)
+	UI.ClaimBtn = mk("TextButton", cfgRow, { Position = UDim2.fromOffset(206, 1), Size = UDim2.fromOffset(96, 28), BackgroundColor3 = Color3.fromRGB(36, 84, 138), Font = Enum.Font.GothamBold, Text = "Claim Booth", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 10, AutoButtonColor = false }, 6)
+	UI.ClearBoothBtn = mk("TextButton", cfgRow, { Position = UDim2.fromOffset(308, 1), Size = UDim2.new(1, -308, 0, 28), BackgroundColor3 = Color3.fromRGB(124, 52, 62), Font = Enum.Font.GothamBold, Text = "Clear All", TextColor3 = Color3.fromRGB(255, 225, 230), TextSize = 10, AutoButtonColor = false }, 6)
+
+	-- 2. Filter Bar
+	local mutWrap = mk("Frame", UI.Body, { LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
+	UI.MutScroll = mk("ScrollingFrame", mutWrap, { Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.fromRGB(12, 16, 23), BorderSizePixel = 0, ScrollBarThickness = 2, ScrollBarImageColor3 = Color3.fromRGB(76, 94, 122), ScrollingDirection = Enum.ScrollingDirection.X, CanvasSize = UDim2.fromOffset(0, 0) }, 7, Color3.fromRGB(38, 48, 66), { 3, 3, 4, 4 })
+	local mutLayout = mk("UIListLayout", UI.MutScroll, { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) })
+	F.trackConn(mutLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		UI.MutScroll.CanvasSize = UDim2.fromOffset(mutLayout.AbsoluteContentSize.X + 8, 0)
+	end))
+
+	-- 3. Search + Scan
+	local searchWrap = mk("Frame", UI.Body, { LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
+	UI.SearchBox = mk("TextBox", searchWrap, { Size = UDim2.new(1, -62, 1, 0), BackgroundColor3 = Color3.fromRGB(12, 16, 23), Font = Enum.Font.Gotham, PlaceholderText = "Search Huge / Titanic (e.g. husky, maple...)", PlaceholderColor3 = Color3.fromRGB(96, 110, 132), Text = "", TextColor3 = Color3.fromRGB(240, 245, 255), TextSize = 12, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left }, 7, Color3.fromRGB(48, 60, 80), { 0, 0, 9, 8 })
+	UI.RefreshBtn = mk("TextButton", searchWrap, { Position = UDim2.new(1, -56, 0, 0), Size = UDim2.fromOffset(56, 30), BackgroundColor3 = Color3.fromRGB(38, 102, 168), Font = Enum.Font.GothamBold, Text = "Scan", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 7)
+
+	-- 4. Pet List
+	UI.ResultScroll = mk("ScrollingFrame", UI.Body, { LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 210), BackgroundColor3 = Color3.fromRGB(12, 16, 23), BorderSizePixel = 0, ScrollBarThickness = 4, ScrollBarImageColor3 = Color3.fromRGB(76, 94, 122), ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 0) }, 8, Color3.fromRGB(38, 48, 66), { 4, 4, 4, 6 })
+	local resLayout = mk("UIListLayout", UI.ResultScroll, { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) })
+	F.trackConn(resLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+		UI.ResultScroll.CanvasSize = UDim2.fromOffset(0, resLayout.AbsoluteContentSize.Y + 8)
+	end))
+
+	for i = 1, Cfg.MAX_RESULTS do
+		local row, stroke = mk("TextButton", UI.ResultScroll, { Name = "Slot_" .. tostring(i), LayoutOrder = i, Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = Color3.fromRGB(20, 26, 37), BorderSizePixel = 0, Text = "", AutoButtonColor = false, Visible = false }, 6, Color3.fromRGB(34, 44, 60))
+		local icon = mk("ImageLabel", row, { Position = UDim2.fromOffset(5, 3), Size = UDim2.fromOffset(32, 32), BackgroundColor3 = Color3.fromRGB(14, 18, 26), BorderSizePixel = 0, ScaleType = Enum.ScaleType.Fit, Image = "" }, 5)
+		local mutBadge = mk("TextLabel", row, { Position = UDim2.fromOffset(42, 9), Size = UDim2.fromOffset(46, 20), BackgroundColor3 = Color3.fromRGB(82, 96, 118), Font = Enum.Font.GothamBold, Text = "BASE", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 9 }, 4)
+		local nameLbl = mk("TextLabel", row, { Position = UDim2.fromOffset(93, 0), Size = UDim2.new(1, -186, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "", TextColor3 = Color3.fromRGB(236, 242, 250), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+		local countLbl = mk("TextLabel", row, { Position = UDim2.new(1, -90, 0, 0), Size = UDim2.fromOffset(84, 38), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "", TextColor3 = Color3.fromRGB(130, 225, 175), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right })
+		local slot = { Button = row, Stroke = stroke, Icon = icon, MutBadge = mutBadge, NameLabel = nameLbl, CountLabel = countLbl, entryRef = nil, Visible = false, IsSelected = false }
+		S.resultSlots[i] = slot
+		F.trackConn(row.MouseButton1Click:Connect(function()
+			if S.isRunning or not slot.entryRef then return end
+			F.toggleEntrySelection(slot.entryRef)
+		end))
+	end
+
+	-- 5. Selected Card
+	local selCard, selStroke = mk("Frame", UI.Body, { LayoutOrder = 5, Size = UDim2.new(1, 0, 0, 46), BackgroundColor3 = Color3.fromRGB(22, 29, 41), BorderSizePixel = 0 }, 8, Color3.fromRGB(46, 58, 78))
+	UI.SelectedStroke = selStroke
+	UI.SelectedIcon = mk("ImageLabel", selCard, { Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(34, 34), BackgroundColor3 = Color3.fromRGB(14, 18, 26), BorderSizePixel = 0, ScaleType = Enum.ScaleType.Fit, Image = "" }, 6)
+	UI.SelectedNameLabel = mk("TextLabel", selCard, { Position = UDim2.fromOffset(48, 5), Size = UDim2.new(1, -102, 0, 18), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "No pet selected", TextColor3 = Color3.fromRGB(238, 244, 252), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.SelectedMetaLabel = mk("TextLabel", selCard, { Position = UDim2.fromOffset(48, 24), Size = UDim2.new(1, -102, 0, 16), BackgroundTransparency = 1, Font = Enum.Font.Gotham, Text = "Click Huge / Titanic above to build selling queue", TextColor3 = Color3.fromRGB(145, 160, 185), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.ClearSelBtn = mk("TextButton", selCard, { Position = UDim2.new(1, -50, 0.5, -12), Size = UDim2.fromOffset(44, 24), BackgroundColor3 = Color3.fromRGB(64, 42, 48), Font = Enum.Font.GothamBold, Text = "Clear", TextColor3 = Color3.fromRGB(245, 200, 205), TextSize = 10, AutoButtonColor = false }, 6)
+
+	-- 6. Start / Stop + Status
+	local actionWrap = mk("Frame", UI.Body, { LayoutOrder = 6, Size = UDim2.new(1, 0, 0, 82), BackgroundTransparency = 1 })
+	UI.StartBtn = mk("TextButton", actionWrap, { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(38, 166, 107), Font = Enum.Font.GothamBold, Text = "START AUTO BOOTH", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 13, AutoButtonColor = false }, 8)
+	UI.StatusLabel = mk("TextLabel", actionWrap, { Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(12, 16, 23), Font = Enum.Font.GothamSemibold, Text = "Initializing...", TextColor3 = Color3.fromRGB(165, 205, 180), TextSize = 11, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center }, 7, Color3.fromRGB(34, 44, 60), { 2, 2, 8, 8 })
+
+	-- 7. Settings Overlay
+	UI.SettingsOverlay = mk("Frame", UI.MainFrame, { Name = "SettingsOverlay", Position = UDim2.fromOffset(0, UI.headerHeight), Size = UDim2.new(1, 0, 1, -UI.headerHeight), BackgroundColor3 = Color3.fromRGB(14, 18, 27), BorderSizePixel = 0, Visible = false, ZIndex = 20 }, nil, nil, { 12, 12, 14, 14 })
+	local setLayout = mk("UIListLayout", UI.SettingsOverlay, { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8) })
+	mk("TextLabel", UI.SettingsOverlay, { LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "Auto-Booth, Rejoin & Hop Settings", TextColor3 = Color3.fromRGB(235, 242, 255), TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 21 })
+
+	local function mkSettingToggleRow(order, labelText)
+		local row = mk("Frame", UI.SettingsOverlay, { LayoutOrder = order, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(22, 28, 40), BorderSizePixel = 0, ZIndex = 21 }, 8, Color3.fromRGB(40, 52, 72))
+		mk("TextLabel", row, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -90, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = labelText, TextColor3 = Color3.fromRGB(220, 230, 246), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22 })
+		local btn = mk("TextButton", row, { Position = UDim2.new(1, -74, 0.5, -12), Size = UDim2.fromOffset(64, 24), BackgroundColor3 = Color3.fromRGB(32, 128, 86), Font = Enum.Font.GothamBold, Text = "ON", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false, ZIndex = 22 }, 6)
+		return btn
+	end
+
+	UI.AutoSaveBtn = mkSettingToggleRow(2, "Auto Save Config (selected pets, % RAP, state)")
+	UI.AutoResumeBtn = mkSettingToggleRow(3, "Auto Claim & Resume Selling on Rejoin / Hop")
+	UI.AutoHopBtn = mkSettingToggleRow(4, "Auto Server Hop when no sales")
+	UI.AutoRejoinBtn = mkSettingToggleRow(5, "Auto Rejoin retries on Disconnect / Error")
+
+	local hopRow = mk("Frame", UI.SettingsOverlay, { LayoutOrder = 6, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(22, 28, 40), BorderSizePixel = 0, ZIndex = 21 }, 8, Color3.fromRGB(40, 52, 72))
+	mk("TextLabel", hopRow, { Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -110, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "Idle time before Hop (minutes):", TextColor3 = Color3.fromRGB(220, 230, 246), TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 22 })
+	UI.HopMinBox = mk("TextBox", hopRow, { Position = UDim2.new(1, -74, 0.5, -12), Size = UDim2.fromOffset(64, 24), BackgroundColor3 = Color3.fromRGB(12, 16, 23), Font = Enum.Font.GothamBold, PlaceholderText = "60", Text = "60", TextColor3 = Color3.fromRGB(125, 225, 165), TextSize = 12, ClearTextOnFocus = false, ZIndex = 22 }, 6, Color3.fromRGB(48, 60, 80))
+
+	local setBtnRow = mk("Frame", UI.SettingsOverlay, { LayoutOrder = 7, Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, ZIndex = 21 })
+	UI.SaveNowBtn = mk("TextButton", setBtnRow, { Size = UDim2.new(0.34, -4, 1, 0), BackgroundColor3 = Color3.fromRGB(38, 102, 168), Font = Enum.Font.GothamBold, Text = "Save Config", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false, ZIndex = 22 }, 7)
+	UI.HopNowBtn = mk("TextButton", setBtnRow, { Position = UDim2.new(0.34, 2, 0, 0), Size = UDim2.new(0.34, -4, 1, 0), BackgroundColor3 = Color3.fromRGB(168, 104, 38), Font = Enum.Font.GothamBold, Text = "Hop Now", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false, ZIndex = 22 }, 7)
+	UI.CloseSettingsBtn = mk("TextButton", setBtnRow, { Position = UDim2.new(0.68, 4, 0, 0), Size = UDim2.new(0.32, -4, 1, 0), BackgroundColor3 = Color3.fromRGB(64, 76, 98), Font = Enum.Font.GothamBold, Text = "Close", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false, ZIndex = 22 }, 7)
+
+	UI.SettingsInfoLbl = mk("TextLabel", UI.SettingsOverlay, { LayoutOrder = 8, Size = UDim2.new(1, 0, 0, 48), BackgroundColor3 = Color3.fromRGB(12, 16, 23), Font = Enum.Font.Gotham, Text = "Config (" .. LocalPlayer.Name .. "): " .. Cfg.CONFIG_FILE .. "\nTip: Put PS99_AutoBooth_v1_EN.lua in executor workspace or autoexec for Rejoin/Hop auto-run.", TextColor3 = Color3.fromRGB(150, 168, 195), TextSize = 10, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 21 }, 7, Color3.fromRGB(34, 44, 60), { 4, 4, 8, 8 })
+end
+
+function F.setStatus(text, color)
+	if S.isDestroyed then return end
+	UI.StatusLabel.Text = tostring(text)
+	UI.StatusLabel.TextColor3 = color or Color3.fromRGB(165, 205, 180)
+end
+
+function F.updateBoothHeader()
+	if S.isDestroyed then return end
+	UI.BoothInfoLbl.Text = string.format("Booth: %d/%d", S.myListingCount, F.getMaxBoothSlots())
+end
+
+function F.toggleEntrySelection(entry)
+	if not entry or not entry.pet then return end
+	local key = entry.pet.lowerId .. "::" .. entry.mutKey
+	local existingIdx = S.selectedKeyMap[key]
+	if existingIdx then
+		table.remove(S.selectedEntries, existingIdx)
+		S.selectedKeyMap = {}
+		for idx, item in ipairs(S.selectedEntries) do
+			S.selectedKeyMap[item.key] = idx
+		end
+	else
+		table.insert(S.selectedEntries, { pet = entry.pet, mutKey = entry.mutKey, key = key })
+		S.selectedKeyMap[key] = #S.selectedEntries
+	end
+	F.refreshSlotHighlights()
+	F.updateSelectedPreview()
+	F.saveConfig(false)
+	local meta = F.getMutationMeta(entry.mutKey)
+	if existingIdx then
+		F.setStatus(string.format("Removed [%s] %s (%d left in queue)", meta.label, entry.pet.displayName, #S.selectedEntries), Color3.fromRGB(245, 185, 95))
+	else
+		F.setStatus(string.format("Added #%d [%s] %s (%d total in queue)", #S.selectedEntries, meta.label, entry.pet.displayName, #S.selectedEntries), Color3.fromRGB(165, 205, 180))
+	end
+end
+
+function F.clearSelections()
+	S.selectedEntries, S.selectedKeyMap = {}, {}
+	F.refreshSlotHighlights()
+	F.updateSelectedPreview()
+	F.saveConfig(false)
+end
+
+function F.syncSettingsUI()
+	if S.isDestroyed then return end
+	local function setToggleStyle(btn, enabled)
+		if not btn then return end
+		btn.Text = enabled and "ON" or "OFF"
+		btn.BackgroundColor3 = enabled and Color3.fromRGB(32, 128, 86) or Color3.fromRGB(88, 46, 54)
+	end
+	setToggleStyle(UI.AutoSaveBtn, S.autoSaveEnabled)
+	setToggleStyle(UI.AutoResumeBtn, S.autoResumeEnabled)
+	setToggleStyle(UI.AutoHopBtn, S.autoHopEnabled)
+	setToggleStyle(UI.AutoRejoinBtn, S.autoRejoinEnabled)
+	if UI.HopMinBox and not UI.HopMinBox:IsFocused() then
+		UI.HopMinBox.Text = tostring(S.hopMinutes)
+	end
+	if UI.AfkBtn then
+		UI.AfkBtn.Text = S.antiAfkEnabled and "AFK: ON" or "AFK: OFF"
+		UI.AfkBtn.TextColor3 = S.antiAfkEnabled and Color3.fromRGB(145, 240, 185) or Color3.fromRGB(220, 165, 165)
+		UI.AfkBtn.BackgroundColor3 = S.antiAfkEnabled and Color3.fromRGB(26, 78, 56) or Color3.fromRGB(68, 42, 48)
+		UI.AfkStroke.Color = S.antiAfkEnabled and Color3.fromRGB(48, 140, 96) or Color3.fromRGB(130, 72, 82)
+	end
+	if UI.TeamToggleBtn then
+		UI.TeamToggleBtn.Text = S.skipEquipped and "Equipped: Skip" or "Equipped: Allow"
+		UI.TeamToggleBtn.BackgroundColor3 = S.skipEquipped and Color3.fromRGB(42, 56, 78) or Color3.fromRGB(148, 94, 38)
+	end
+end
+
+function F.refreshSlotHighlights()
+	for i = 1, Cfg.MAX_RESULTS do
+		local slot = S.resultSlots[i]
+		if slot.Visible and slot.entryRef then
+			local key = slot.entryRef.pet.lowerId .. "::" .. slot.entryRef.mutKey
+			local selIdx = S.selectedKeyMap[key]
+			local isSel = selIdx ~= nil
+			slot.IsSelected = isSel
+			slot.Button.BackgroundColor3 = isSel and Color3.fromRGB(30, 56, 46) or Color3.fromRGB(20, 26, 37)
+			slot.Stroke.Color = isSel and Color3.fromRGB(64, 185, 125) or Color3.fromRGB(34, 44, 60)
+			slot.NameLabel.Text = isSel and ("#" .. tostring(selIdx) .. " " .. slot.entryRef.pet.displayName) or slot.entryRef.pet.displayName
+		end
+	end
+end
+
+function F.updateSelectedPreview()
+	local count = #S.selectedEntries
+	if count == 0 then
+		UI.SelectedStroke.Color = Color3.fromRGB(46, 58, 78)
+		UI.SelectedIcon.Image = ""
+		UI.SelectedNameLabel.Text = "No pet selected"
+		UI.SelectedMetaLabel.Text, UI.SelectedMetaLabel.TextColor3 = "Click Huge / Titanic above to build selling queue", Color3.fromRGB(145, 160, 185)
+		return
+	end
+	local first = S.selectedEntries[1]
+	local pet, mutKey = first.pet, first.mutKey
+	local meta = F.getMutationMeta(mutKey)
+	local totalAvail = 0
+	for _, sel in ipairs(S.selectedEntries) do
+		local st = S.statsByPetAndMut[sel.pet.lowerId] and S.statsByPetAndMut[sel.pet.lowerId][sel.mutKey]
+		totalAvail = totalAvail + (st and st.avail or 0)
+	end
+	local rap = (S.rapByPetAndMut[pet.lowerId] and S.rapByPetAndMut[pet.lowerId][mutKey]) or 0
+	local price = F.calcBoothPrice(rap)
+	local pct = F.getSanitizedPct()
+
+	UI.SelectedStroke.Color = meta.color
+	UI.SelectedIcon.Image = (mutKey == "golden" or mutKey == "shiny_golden") and pet.goldenThumbnail or pet.thumbnail
+	if count == 1 then
+		UI.SelectedNameLabel.Text = string.format("[%s] %s (x%s)", meta.label, pet.displayName, F.formatNumber(totalAvail))
+	else
+		UI.SelectedNameLabel.Text = string.format("Selected %d types | #1 [%s] %s (+%d)", count, meta.label, pet.displayName, count - 1)
+	end
+	if rap > 0 then
+		UI.SelectedMetaLabel.Text = string.format("Total avail: x%s | #1 (%g%%): %s | Listed: %d", F.formatNumber(totalAvail), pct, F.formatCompact(price), S.listedSessionCount)
+		UI.SelectedMetaLabel.TextColor3 = totalAvail > 0 and Color3.fromRGB(125, 225, 165) or Color3.fromRGB(245, 185, 95)
+	else
+		UI.SelectedMetaLabel.Text = string.format("Total avail: x%s | #1 no RAP | Listed: %d", F.formatNumber(totalAvail), S.listedSessionCount)
+		UI.SelectedMetaLabel.TextColor3 = Color3.fromRGB(245, 185, 95)
+	end
+end
+
+function F.updateSearchResults()
+	local query = string.lower(F.trimString(UI.SearchBox.Text))
+	local matches = {}
+	for _, pet in ipairs(S.ownedPetsList) do
+		local passCat = true
+		if S.selectedMutFilter == "huge" and not pet.isHuge then passCat = false
+		elseif S.selectedMutFilter == "titanic" and not pet.isTitanic then passCat = false end
+		local passSearch = (query == "") or string.find(pet.searchBlob, query, 1, true) ~= nil
+		if passCat and passSearch then
+			local petMap = S.statsByPetAndMut[pet.lowerId]
+			if petMap then
+				if S.selectedMutFilter ~= "all" and S.selectedMutFilter ~= "huge" and S.selectedMutFilter ~= "titanic" then
+					local st = petMap[S.selectedMutFilter]
+					if st and st.total > 0 then table.insert(matches, { pet = pet, mutKey = S.selectedMutFilter }) end
+				else
+					local keys = {}
+					for mk, st in pairs(petMap) do if st.total > 0 then table.insert(keys, mk) end end
+					table.sort(keys, function(a, b)
+						local oa, ob = Cfg.MUTATION_ORDER[a] or 50, Cfg.MUTATION_ORDER[b] or 50
+						if oa ~= ob then return oa < ob end
+						return a < b
+					end)
+					for _, mk in ipairs(keys) do table.insert(matches, { pet = pet, mutKey = mk }) end
+				end
+			end
+		end
+		if #matches >= Cfg.MAX_RESULTS then break end
+	end
+
+	for i = 1, Cfg.MAX_RESULTS do
+		local slot, entry = S.resultSlots[i], matches[i]
+		if entry then
+			local pet, mk = entry.pet, entry.mutKey
+			local meta = F.getMutationMeta(mk)
+			local st = S.statsByPetAndMut[pet.lowerId] and S.statsByPetAndMut[pet.lowerId][mk]
+			local avail = st and st.avail or 0
+			local rap = S.rapByPetAndMut[pet.lowerId] and S.rapByPetAndMut[pet.lowerId][mk] or 0
+			slot.entryRef, slot.Visible, slot.Button.Visible = entry, true, true
+			slot.Icon.Image = (mk == "golden" or mk == "shiny_golden") and pet.goldenThumbnail or pet.thumbnail
+			slot.MutBadge.Text, slot.MutBadge.BackgroundColor3 = meta.short, meta.color
+			slot.NameLabel.Text = pet.displayName
+			slot.CountLabel.Text = string.format("x%s (%s)", F.formatNumber(avail), rap > 0 and F.formatCompact(F.calcBoothPrice(rap)) or "?")
+			slot.CountLabel.TextColor3 = avail > 0 and Color3.fromRGB(125, 225, 165) or Color3.fromRGB(245, 185, 95)
+		else
+			slot.entryRef, slot.Visible, slot.Button.Visible = nil, false, false
+		end
+	end
+	F.refreshSlotHighlights()
+end
+
+function F.rebuildFilterBar()
+	F.clearConnList(S.mutConnections)
+	for _, c in ipairs(UI.MutScroll:GetChildren()) do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	for idx, entry in ipairs(Cfg.FILTER_TABS) do
+		local btn = Instance.new("TextButton")
+		btn.LayoutOrder, btn.Size, btn.BorderSizePixel = idx, UDim2.fromOffset(math.max(46, #entry.label * 7 + 12), 22), 0
+		btn.Font, btn.Text, btn.TextSize, btn.AutoButtonColor = Enum.Font.GothamBold, entry.label, 10, false
+		btn.Parent = UI.MutScroll
+		local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 5); c.Parent = btn
+		local isSel = (S.selectedMutFilter == entry.key)
+		btn.BackgroundColor3 = isSel and entry.color or Color3.fromRGB(26, 33, 46)
+		btn.TextColor3 = isSel and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 198, 220)
+		table.insert(S.mutConnections, btn.MouseButton1Click:Connect(function()
+			if S.isRunning then return end
+			S.selectedMutFilter = entry.key
+			F.rebuildFilterBar()
+			F.updateSearchResults()
+			F.updateSelectedPreview()
+		end))
+	end
+end
+
+function F.isUidListed(uid)
+	if S.pendingListedUids[uid] then return true end
+	for _, lData in pairs(S.myListings) do
+		if type(lData) == "table" and type(lData.Item) == "table" then
+			if rawget(lData.Item, "_uid") == uid then return true end
+			if type(lData.Item.GetUID) == "function" then
+				local ok, u = pcall(lData.Item.GetUID, lData.Item)
+				if ok and u == uid then return true end
+			end
+		end
+	end
+	return false
+end
+
+function F.findNextCandidateUid(targetLowerId, targetMutKey)
+	local save = F.getSave()
+	local invPets = save and rawget(save, "Inventory") and rawget(save.Inventory, "Pet")
+	if type(invPets) ~= "table" then return nil, 0 end
+	local eqSet = F.getEquippedSet(save)
+	local petRec = S.petByLowerId[targetLowerId]
+	for uid, item in pairs(invPets) do
+		if type(uid) == "string" and type(item) == "table" and not F.isUidListed(uid) then
+			local id = rawget(item, "id")
+			if type(id) == "string" and string.lower(id) == targetLowerId and F.getItemMutKey(item) == targetMutKey then
+				if not F.isStackUntradeable(item, petRec) then
+					local isEq = (eqSet[uid] == true) or (rawget(item, "_eq") == true)
+					if not (S.skipEquipped and isEq) then
+						local rap = F.getPetRAP(uid)
+						if rap > 0 then
+							return uid, rap
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil, 0
+end
+
+function F.findNextSelectedCandidate()
+	for idx, sel in ipairs(S.selectedEntries) do
+		if sel and sel.pet and sel.mutKey then
+			local uid, rap = F.findNextCandidateUid(sel.pet.lowerId, sel.mutKey)
+			if uid then
+				return uid, rap, sel, idx
+			end
+		end
+	end
+	return nil, 0, nil, nil
+end
+
+function F.formatDuration(sec)
+	local s = math.max(0, math.floor(sec))
+	local m = math.floor(s / 60)
+	local rem = s % 60
+	if m >= 60 then
+		return string.format("%dh %dm", math.floor(m / 60), m % 60)
+	elseif m > 0 then
+		return string.format("%dm %02ds", m, rem)
+	end
+	return string.format("%ds", rem)
+end
+
+function F.runScan()
+	if S.isScanning or S.isDestroyed then return end
+	S.isScanning, UI.RefreshBtn.Text = true, "..."
+	local ok, total = F.refreshInventory()
+	F.applyRestoredSelection()
+	if F.isInTradingPlaza() then F.syncBoothStateFromServer() end
+	F.updateBoothHeader()
+	F.updateSearchResults()
+	F.updateSelectedPreview()
+	S.isScanning = false
+	if not S.isDestroyed then
+		UI.RefreshBtn.Text = "Scan"
+		if ok then
+			F.setStatus(string.format("Scan OK | %d Huge/Titanic avail | Selected %d | Booth %d/%d", total, #S.selectedEntries, S.myListingCount, F.getMaxBoothSlots()), Color3.fromRGB(130, 220, 165))
+		else
+			F.setStatus("Could not read Save Inventory!", Color3.fromRGB(245, 135, 120))
+		end
+	end
+end
+
+function F.stopAuto()
+	S.cancelRequested = true
+	if S.runThread and coroutine.status(S.runThread) ~= "dead" then pcall(task.cancel, S.runThread) end
+	S.runThread = nil
+	S.isRunning = false
+	S.wasRunning = false
+	F.saveConfig(false)
+	if not S.isDestroyed then
+		F.tweenProp(UI.StartBtn, { BackgroundColor3 = Color3.fromRGB(38, 166, 107) }, 0.14)
+		UI.StartBtn.Text = "START AUTO BOOTH"
+		F.setStatus("Auto Booth stopped.", Color3.fromRGB(245, 185, 95))
+	end
+end
+
+function F.startAuto()
+	if S.isRunning then F.stopAuto() return end
+	if #S.selectedEntries == 0 then
+		F.setStatus("Select at least 1 Huge / Titanic before starting!", Color3.fromRGB(245, 175, 95))
+		return
+	end
+
+	S.isRunning, S.cancelRequested, S.wasRunning = true, false, true
+	S.lastSaleAt = os.clock()
+	S.prevDiamonds = F.getDiamonds()
+	F.saveConfig(false)
+	F.queueSelfForTeleport()
+	F.tweenProp(UI.StartBtn, { BackgroundColor3 = Color3.fromRGB(194, 58, 70) }, 0.14)
+	UI.StartBtn.Text = "STOP AUTO BOOTH"
+
+	S.runThread = task.spawn(function()
+		local cdBackoff = 5
+		while S.isRunning and not S.cancelRequested and not S.isDestroyed do
+			local pct = F.getSanitizedPct()
+			local hopWaitSec = F.getSanitizedHopMinutes() * 60
+			if not F.isInTradingPlaza() then
+				F.setStatus("Teleporting to Trading Plaza...", Color3.fromRGB(130, 200, 255))
+				local okTp, errTp = F.invokeNet("Travel to Trading Plaza")
+				if not okTp then
+					F.setStatus("Trading Plaza error: " .. tostring(errTp) .. " (retrying in 3s)", Color3.fromRGB(245, 165, 110))
+					task.wait(3)
+				else
+					task.wait(5)
+				end
+			else
+				if S.autoHopEnabled and (os.clock() - S.lastSaleAt) >= hopWaitSec then
+					local okHop, hopErr = F.serverHop()
+					if not okHop then
+						F.setStatus("Server Hop error: " .. tostring(hopErr) .. " (retrying in 10s)", Color3.fromRGB(245, 165, 110))
+						task.wait(10)
+					end
+				else
+					local myBoothModel = F.findMyBoothInWorkspace()
+					if not myBoothModel then
+						F.setStatus("Teleporting to claim an open Booth...", Color3.fromRGB(130, 200, 255))
+						local okClaim, claimMsg = F.claimBoothAndTeleport()
+						F.setStatus(claimMsg, okClaim and Color3.fromRGB(125, 225, 165) or Color3.fromRGB(245, 165, 110))
+						if not okClaim then task.wait(3) end
+					else
+						local char = LocalPlayer.Character
+						local root = char and char:FindFirstChild("HumanoidRootPart")
+						if root and (root.Position - myBoothModel:GetPivot().Position).Magnitude > 18 then
+							pcall(function() char:PivotTo(myBoothModel:GetPivot() * CFrame.new(0, 3, -5)) end)
+						end
+						F.syncBoothStateFromServer()
+						F.updateBoothHeader()
+						local maxSlots = F.getMaxBoothSlots()
+						if S.myListingCount < maxSlots then
+							local uid, rap, selEntry, qIdx = F.findNextSelectedCandidate()
+							if not uid then
+								local hopInfo = S.autoHopEnabled and (" | Hop in: " .. F.formatDuration(hopWaitSec - (os.clock() - S.lastSaleAt))) or ""
+								F.setStatus("Out of all selected pets to list!" .. hopInfo, Color3.fromRGB(245, 185, 95))
+								task.wait(2)
+							else
+								local targetPet, targetMut = selEntry.pet, selEntry.mutKey
+								local price = F.calcBoothPrice(rap)
+								F.setStatus(string.format("Listing #%d [%s] %s for %s (%g%% RAP)...", qIdx, F.getMutationMeta(targetMut).label, targetPet.displayName, F.formatCompact(price), pct), Color3.fromRGB(130, 200, 255))
+								local okList, listErr = F.invokeNet("Booths_CreateListing", uid, price, 1)
+								if okList then
+									cdBackoff = 5
+									S.pendingListedUids[uid] = true
+									S.listedSessionCount = S.listedSessionCount + 1
+									task.wait(0.35)
+									F.syncBoothStateFromServer()
+									F.refreshInventory()
+									F.updateBoothHeader()
+									F.updateSearchResults()
+									F.updateSelectedPreview()
+									F.setStatus(string.format("Listed %s (%s) | Booth: %d/%d | Session: %d", targetPet.displayName, F.formatCompact(price), S.myListingCount, maxSlots, S.listedSessionCount), Color3.fromRGB(115, 225, 155))
+									task.wait(Cfg.LIST_DELAY)
+								else
+									local errStr = tostring(listErr or "Error")
+									local le = string.lower(errStr)
+									if string.find(le, "enough") or string.find(le, "found") or string.find(le, "exist") then
+										S.pendingListedUids[uid] = true
+									end
+									local waitSec = (string.find(le, "cooldown") or string.find(le, "fast") or string.find(le, "later")) and cdBackoff or 1.2
+									if waitSec == cdBackoff then cdBackoff = math.min(30, cdBackoff + 5) end
+									F.setStatus(string.format("Listing error: %s (wait %gs)", errStr, waitSec), Color3.fromRGB(245, 145, 110))
+									task.wait(waitSec)
+								end
+							end
+						else
+							cdBackoff = 5
+							local remHop = hopWaitSec - (os.clock() - S.lastSaleAt)
+							local hopTxt = S.autoHopEnabled and (" | Hop in: " .. F.formatDuration(remHop)) or ""
+							F.setStatus(string.format("Booth full (%d/%d) - Watching slots (%d types)%s", S.myListingCount, maxSlots, #S.selectedEntries, hopTxt), Color3.fromRGB(165, 205, 180))
+							S.boothWakeSignal = false
+							local waitUntil = os.clock() + Cfg.POLL_INTERVAL
+							while os.clock() < waitUntil and not S.boothWakeSignal and S.isRunning and not S.cancelRequested and not S.isDestroyed do
+								task.wait(0.2)
+							end
+						end
+					end
+				end
+			end
+		end
+		if S.isRunning then F.stopAuto() end
+	end)
+end
+
+-- Anti-AFK + Booth Broadcast Listener + UI Wiring
+F.trackConn(LocalPlayer.Idled:Connect(function()
+	if S.isDestroyed or not S.antiAfkEnabled then return end
+	pcall(function() VirtualUser:CaptureController(); VirtualUser:ClickButton2(Vector2.new()) end)
+end))
+F.trackThread(task.spawn(function()
+	while not S.isDestroyed do
+		task.wait(300)
+		if S.isDestroyed then break end
+		if S.antiAfkEnabled then pcall(function() VirtualUser:CaptureController() end) end
+	end
+end))
+
+do
+	local netFolder = ReplicatedStorage:FindFirstChild("Network")
+	local broadcastEv = netFolder and netFolder:FindFirstChild("Booths_Broadcast")
+	if broadcastEv and broadcastEv:IsA("RemoteEvent") then
+		F.trackConn(broadcastEv.OnClientEvent:Connect(function(plr, pkt)
+			if plr == LocalPlayer or (type(pkt) == "table" and pkt.PlayerID == LocalPlayer.UserId) then
+				S.boothWakeSignal = true
+			end
+		end))
+	end
+
+	local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
+	F.trackConn(UI.Header.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragInput, dragStart, startPos = true, input, input.Position, UI.MainFrame.Position
+		end
+	end))
+	F.trackConn(UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input == dragInput or input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			local curVp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+			local size = UI.MainFrame.AbsoluteSize
+			UI.MainFrame.Position = UDim2.fromOffset(math.clamp(startPos.X.Offset + delta.X, 0, math.max(0, curVp.X - size.X)), math.clamp(startPos.Y.Offset + delta.Y, 0, math.max(0, curVp.Y - UI.headerHeight)))
+		end
+	end))
+	F.trackConn(UserInputService.InputEnded:Connect(function(input)
+		if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, dragInput = false, nil
+		end
+	end))
+
+	F.trackConn(UI.MinBtn.MouseButton1Click:Connect(function()
+		S.isMinimized = not S.isMinimized
+		UI.MinBtn.Text = S.isMinimized and "+" or "-"
+		UI.Body.Visible = not S.isMinimized
+		if S.isMinimized then UI.SettingsOverlay.Visible = false; S.settingsOpen = false end
+		F.tweenProp(UI.MainFrame, { Size = UDim2.fromOffset(UI.winWidth, S.isMinimized and UI.headerHeight or UI.winHeight) }, 0.16)
+	end))
+
+	local function toggleSettings(forceState)
+		if forceState ~= nil then S.settingsOpen = forceState else S.settingsOpen = not S.settingsOpen end
+		if S.settingsOpen and S.isMinimized then
+			S.isMinimized = false
+			UI.MinBtn.Text = "-"
+			UI.Body.Visible = true
+			F.tweenProp(UI.MainFrame, { Size = UDim2.fromOffset(UI.winWidth, UI.winHeight) }, 0.16)
+		end
+		UI.SettingsOverlay.Visible = S.settingsOpen
+		F.syncSettingsUI()
+	end
+	F.trackConn(UI.SettingsBtn.MouseButton1Click:Connect(function() toggleSettings() end))
+	F.trackConn(UI.CloseSettingsBtn.MouseButton1Click:Connect(function() toggleSettings(false) end))
+
+	F.trackConn(UI.AutoSaveBtn.MouseButton1Click:Connect(function()
+		S.autoSaveEnabled = not S.autoSaveEnabled
+		F.syncSettingsUI()
+		F.saveConfig(true)
+	end))
+	F.trackConn(UI.AutoResumeBtn.MouseButton1Click:Connect(function()
+		S.autoResumeEnabled = not S.autoResumeEnabled
+		F.syncSettingsUI()
+		F.saveConfig(false)
+	end))
+	F.trackConn(UI.AutoHopBtn.MouseButton1Click:Connect(function()
+		S.autoHopEnabled = not S.autoHopEnabled
+		F.syncSettingsUI()
+		F.saveConfig(false)
+	end))
+	F.trackConn(UI.AutoRejoinBtn.MouseButton1Click:Connect(function()
+		S.autoRejoinEnabled = not S.autoRejoinEnabled
+		F.syncSettingsUI()
+		F.saveConfig(false)
+	end))
+	F.trackConn(GuiService.ErrorMessageChanged:Connect(function(msg)
+		if S.isDestroyed or not S.autoRejoinEnabled then return end
+		if type(msg) == "string" and msg ~= "" then
+			F.trackThread(task.spawn(F.triggerAutoRejoin, msg))
+		end
+	end))
+	F.trackConn(UI.HopMinBox:GetPropertyChangedSignal("Text"):Connect(function()
+		S.hopMinutes = F.getSanitizedHopMinutes()
+		F.saveConfig(false)
+	end))
+	F.trackConn(UI.SaveNowBtn.MouseButton1Click:Connect(function()
+		local okSave = F.saveConfig(true)
+		F.setStatus(okSave and ("Saved Config: " .. Cfg.CONFIG_FILE) or "Executor does not support writefile!", okSave and Color3.fromRGB(125, 225, 165) or Color3.fromRGB(245, 145, 110))
+		toggleSettings(false)
+	end))
+	F.trackConn(UI.HopNowBtn.MouseButton1Click:Connect(function()
+		toggleSettings(false)
+		F.trackThread(task.spawn(function()
+			local okHop, errHop = F.serverHop()
+			if not okHop then F.setStatus("Server Hop error: " .. tostring(errHop), Color3.fromRGB(245, 145, 110)) end
+		end))
+	end))
+
+	local function cleanup()
+		if S.isDestroyed then return end
+		S.isDestroyed, S.cancelRequested, S.isRunning, S.isScanning = true, true, false, false
+		if S.runThread and coroutine.status(S.runThread) ~= "dead" then pcall(task.cancel, S.runThread) end
+		for i = #S.activeThreads, 1, -1 do
+			if S.activeThreads[i] and coroutine.status(S.activeThreads[i]) ~= "dead" then pcall(task.cancel, S.activeThreads[i]) end
+			S.activeThreads[i] = nil
+		end
+		F.clearConnList(S.mutConnections)
+		F.clearConnList(S.connections)
+		if UI.ScreenGui and UI.ScreenGui.Parent then UI.ScreenGui:Destroy() end
+	end
+	globalEnv.PS99_AutoBooth_Cleanup = cleanup
+	F.trackConn(UI.CloseBtn.MouseButton1Click:Connect(cleanup))
+
+	F.trackConn(UI.AfkBtn.MouseButton1Click:Connect(function()
+		S.antiAfkEnabled = not S.antiAfkEnabled
+		F.syncSettingsUI()
+		F.saveConfig(false)
+	end))
+
+	F.trackConn(UI.PctBox:GetPropertyChangedSignal("Text"):Connect(function()
+		pcall(function() F.updateSearchResults(); F.updateSelectedPreview(); F.saveConfig(false) end)
+	end))
+	F.trackConn(UI.SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+		pcall(F.updateSearchResults)
+	end))
+
+	F.trackConn(UI.TeamToggleBtn.MouseButton1Click:Connect(function()
+		if S.isRunning or S.isScanning then return end
+		S.skipEquipped = not S.skipEquipped
+		F.syncSettingsUI()
+		F.saveConfig(false)
+		F.runScan()
+	end))
+
+	F.trackConn(UI.ClearSelBtn.MouseButton1Click:Connect(function()
+		if S.isRunning then return end
+		F.clearSelections()
+		F.setStatus("Cleared all selected pets.", Color3.fromRGB(245, 185, 95))
+	end))
+
+	F.trackConn(UI.ClaimBtn.MouseButton1Click:Connect(function()
+		if S.isRunning then return end
+		F.trackThread(task.spawn(function()
+			local okC, msg = F.claimBoothAndTeleport()
+			F.updateBoothHeader()
+			F.setStatus(msg, okC and Color3.fromRGB(125, 225, 165) or Color3.fromRGB(245, 165, 110))
+		end))
+	end))
+
+	F.trackConn(UI.ClearBoothBtn.MouseButton1Click:Connect(function()
+		if S.isRunning then return end
+		F.trackThread(task.spawn(function()
+			S.isClearingBooth = true
+			F.syncBoothStateFromServer()
+			local removed = 0
+			for lUid in pairs(S.myListings) do
+				if F.invokeNet("Booths_RemoveListing", lUid) then removed = removed + 1 end
+				task.wait(0.15)
+			end
+			F.syncBoothStateFromServer()
+			S.isClearingBooth = false
+			F.refreshInventory()
+			F.updateBoothHeader()
+			F.updateSearchResults()
+			F.updateSelectedPreview()
+			F.setStatus("Removed " .. tostring(removed) .. " pets from Booth.", Color3.fromRGB(165, 205, 180))
+		end))
+	end))
+
+	F.trackConn(UI.RefreshBtn.MouseButton1Click:Connect(function()
+		if not S.isRunning and not S.isScanning then F.trackThread(task.spawn(F.runScan)) end
+	end))
+
+	F.trackConn(UI.StartBtn.MouseButton1Click:Connect(function()
+		local ok, err = pcall(F.startAuto)
+		if not ok then F.setStatus("Error: " .. tostring(err), Color3.fromRGB(245, 110, 110)) end
+	end))
+end
+
+function F.waitForGameReady()
+	if not game:IsLoaded() then
+		pcall(function() game.Loaded:Wait() end)
+	end
+	for _ = 1, 120 do
+		if S.isDestroyed then return false end
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		local things = workspace:FindFirstChild("__THINGS")
+		local lib = ReplicatedStorage:FindFirstChild("Library")
+		local client = lib and lib:FindFirstChild("Client")
+		local saveMod = client and client:FindFirstChild("Save")
+		local netMod = client and client:FindFirstChild("Network")
+		local dirMod = lib and lib:FindFirstChild("Directory")
+		if pg and pg:FindFirstChild("Main") and things and saveMod and netMod and dirMod then
+			if type(getloadedmodules) == "function" then
+				local okL, mods = pcall(getloadedmodules)
+				if okL and type(mods) == "table" then
+					local hasSave, hasNet, hasDir = false, false, false
+					for _, m in ipairs(mods) do
+						if m == saveMod then hasSave = true
+						elseif m == netMod then hasNet = true
+						elseif m == dirMod then hasDir = true end
+						if hasSave and hasNet and hasDir then break end
+					end
+					if hasSave and hasNet and hasDir then
+						task.wait(1.5)
+						return true
+					end
+				end
+			else
+				task.wait(18)
+				return true
+			end
+		end
+		task.wait(0.5)
+	end
+	return false
+end
+
+F.rebuildFilterBar()
+F.trackThread(task.spawn(function()
+	F.loadConfig()
+	F.syncSettingsUI()
+	F.setStatus("Waiting for game to finish loading...", Color3.fromRGB(130, 200, 255))
+	F.waitForGameReady()
+	if S.isDestroyed then return end
+	F.setStatus("Loading Save Inventory...", Color3.fromRGB(130, 200, 255))
+	for _ = 1, 60 do
+		if S.isDestroyed then return end
+		if not S.SaveMod or not next(S.PetDirectory) then
+			F.initModules()
+		end
+		if F.getSave() and next(S.PetDirectory) then
+			break
+		end
+		task.wait(0.5)
+	end
+	if S.isDestroyed then return end
+	F.runScan()
+	S.isInitializing = false
+	if S.autoResumeEnabled and S.wasRunning and #S.selectedEntries > 0 and not S.isDestroyed then
+		F.setStatus("Previous session detected - Auto resuming in 2s...", Color3.fromRGB(130, 200, 255))
+		task.wait(2)
+		if not S.isDestroyed and not S.isRunning and #S.selectedEntries > 0 then
+			F.startAuto()
+		end
+	end
+end))
