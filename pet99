@@ -8,6 +8,7 @@ local VirtualUser = game:GetService("VirtualUser")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local GuiService = game:GetService("GuiService")
+local RunService = game:GetService("RunService")
 
 local unpackFn = table.unpack or unpack
 
@@ -22,7 +23,7 @@ if not LocalPlayer then
 end
 
 local globalEnv = (type(getgenv) == "function" and getgenv()) or _G
-local BUILD_VER = 2026120401
+local BUILD_VER = 2026120701
 globalEnv.__PS99_TradeHub_Ver = BUILD_VER
 if type(globalEnv.PS99_TradeHub_Cleanup) == "function" then
 	pcall(globalEnv.PS99_TradeHub_Cleanup)
@@ -73,6 +74,19 @@ local Cfg = {
 		{ key = "Seed", label = "Seed", short = "SEED", color = Color3.fromRGB(163, 230, 53) },
 		{ key = "other", label = "Other", short = "ITEM", color = Color3.fromRGB(148, 163, 184) },
 	},
+	MAIL_TRADE_ITEM_TABS = {
+		{ key = "item_Enchant", label = "Enchant", cat = "Enchant", color = Color3.fromRGB(139, 92, 246) },
+		{ key = "item_Potion", label = "Potion", cat = "Potion", color = Color3.fromRGB(56, 189, 248) },
+		{ key = "item_all", label = "All Items", cat = nil, color = Color3.fromRGB(251, 146, 60) },
+	},
+	OPEN_FILTER_TABS = {
+		{ key = "all", label = "All", short = "ALL", color = Color3.fromRGB(244, 114, 182) },
+		{ key = "Lootbox", label = "Lootbox", short = "LOOT", color = Color3.fromRGB(234, 179, 8) },
+		{ key = "Misc", label = "Gift / Bag", short = "GIFT", color = Color3.fromRGB(16, 185, 129) },
+		{ key = "Egg", label = "Egg", short = "EGG", color = Color3.fromRGB(168, 85, 247) },
+	},
+	VOUCHER_TRIGGER_GEMS = 20000000,
+	VOUCHER_TARGET_SLOTS = 50,
 }
 
 local S = {
@@ -94,6 +108,9 @@ local S = {
 	-- Editable Settings
 	autoHopEnabled = true,
 	autoClaimMail = false,
+	autoUnlockCastle = true,
+	autoClaimFreeGift = true,
+	autoBuyVoucher = true,
 	hopMinutes = 60,
 
 	-- State flags
@@ -126,6 +143,11 @@ local S = {
 	TradingCmdsMod = nil,
 	PlaceFileMod = nil,
 	FFlagsMod = nil,
+	LootboxCmdsMod = nil,
+	SignalMod = nil,
+	LuaScannerMod = nil,
+	BoothBuyFpMod = nil,
+	FreeGiftsDir = nil,
 	PetDirectory = {},
 
 	-- Inventory & selections
@@ -140,6 +162,8 @@ local S = {
 	knownItemMeta = {},
 	dirOrderMap = {},
 	selectedMutFilter = "all",
+	selectedMailFilter = "all",
+	selectedTradeFilter = "all",
 	selectedItemCat = "all",
 	boothSlots = {},
 	itemSlots = {},
@@ -202,6 +226,21 @@ local S = {
 	mailForceUiRefresh = false,
 	pendingMailUuids = {},
 	pendingMailList = {},
+	isUnlockingCastle = false,
+	isBuyingVoucher = false,
+	lastVoucherAttemptAt = 0,
+	failedVoucherJobs = {},
+	openSlots = {},
+	openSelected = {},
+	openKeyMap = {},
+	ownedOpenablesList = {},
+	openableByKey = {},
+	statsByOpenKey = {},
+	selectedOpenFilter = "all",
+	isOpenRunning = false,
+	openCancel = false,
+	openThread = nil,
+	singleOpenMiscIds = {},
 }
 
 local UI = {}
@@ -340,6 +379,11 @@ function F.initModules()
 	S.PetItemMod = items and F.safeRequire(items:FindFirstChild("PetItem"))
 	S.ItemsMod = items and F.safeRequire(items)
 	S.PlaceFileMod = modules and F.safeRequire(modules:FindFirstChild("PlaceFile"))
+	S.LootboxCmdsMod = client and F.safeRequire(client:FindFirstChild("LootboxCmds"))
+	S.SignalMod = lib and F.safeRequire(lib:FindFirstChild("Signal"))
+	S.LuaScannerMod = modules and F.safeRequire(modules:FindFirstChild("LuaScanner"))
+	local util = lib:FindFirstChild("Util")
+	S.BoothBuyFpMod = util and F.safeRequire(util:FindFirstChild("BoothBuyFingerprint"))
 
 	local dir = lib:FindFirstChild("Directory")
 	local dirMod = dir and F.safeRequire(dir)
@@ -347,6 +391,11 @@ function F.initModules()
 		S.PetDirectory = dirMod.Pets
 	elseif dir and dir:FindFirstChild("Pets") then
 		S.PetDirectory = F.safeRequire(dir:FindFirstChild("Pets")) or {}
+	end
+	if type(dirMod) == "table" and type(dirMod.FreeGifts) == "table" then
+		S.FreeGiftsDir = dirMod.FreeGifts
+	elseif dir and dir:FindFirstChild("FreeGifts") then
+		S.FreeGiftsDir = F.safeRequire(dir:FindFirstChild("FreeGifts"))
 	end
 end
 
@@ -903,6 +952,47 @@ function F.syncBoothStateFromServer(forceFresh)
 	return synced or okPrompt
 end
 
+function F.getAllBoothsMap()
+	if type(S.cachedBoothMap) == "table" then
+		for k, pkt in pairs(S.cachedBoothMap) do
+			if type(pkt) == "table" and type(rawget(pkt, "Listings")) == "table" then
+				return S.cachedBoothMap
+			end
+		end
+	end
+	local getUpv = (type(debug) == "table" and debug.getupvalues) or getupvalues
+	local debugInfo = type(debug) == "table" and debug.info or nil
+	if type(getUpv) == "function" and type(getgc) == "function" then
+		local okGc, fns = pcall(getgc, false)
+		if okGc and type(fns) == "table" then
+			for _, fn in ipairs(fns) do
+				if type(fn) == "function" then
+					local src = debugInfo and debugInfo(fn, "s") or ""
+					if src ~= "" and string.find(src, "BoothCmds", 1, true) then
+						local fnName = debugInfo and debugInfo(fn, "n") or ""
+						local okU, ups = pcall(getUpv, fn)
+						if okU and type(ups) == "table" then
+							for _, v in pairs(ups) do
+								if type(v) == "table" and rawget(v, "Listings") == nil then
+									for _, pkt in pairs(v) do
+										if type(pkt) == "table" and type(rawget(pkt, "Listings")) == "table" and rawget(pkt, "BoothID") ~= nil then
+											if fnName == "getState" or fnName == "cachePacket" or fnName == "" then
+												S.cachedBoothMap = v
+												return v
+											end
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return S.cachedBoothMap
+end
+
 function F.getQueueOnTeleportFn()
 	if type(queue_on_teleport) == "function" then return queue_on_teleport end
 	if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
@@ -955,6 +1045,9 @@ function F.saveConfig(force)
 	local payload = {
 		autoHopEnabled = S.autoHopEnabled,
 		autoClaimMail = S.autoClaimMail,
+		autoUnlockCastle = S.autoUnlockCastle,
+		autoClaimFreeGift = S.autoClaimFreeGift,
+		autoBuyVoucher = S.autoBuyVoucher,
 		autoResetBoothEnabled = S.autoResetBoothEnabled,
 		autoResetBoothMinutes = S.autoResetBoothMinutes,
 		lastBoothResetUnix = S.lastBoothResetUnix or 0,
@@ -992,6 +1085,9 @@ function F.loadConfig()
 	S.isLoadingConfig = true
 	if type(data.autoHopEnabled) == "boolean" then S.autoHopEnabled = data.autoHopEnabled end
 	if type(data.autoClaimMail) == "boolean" then S.autoClaimMail = data.autoClaimMail end
+	if type(data.autoUnlockCastle) == "boolean" then S.autoUnlockCastle = data.autoUnlockCastle end
+	if type(data.autoClaimFreeGift) == "boolean" then S.autoClaimFreeGift = data.autoClaimFreeGift end
+	if type(data.autoBuyVoucher) == "boolean" then S.autoBuyVoucher = data.autoBuyVoucher end
 	if type(data.autoResetBoothEnabled) == "boolean" then S.autoResetBoothEnabled = data.autoResetBoothEnabled end
 	if type(data.autoResetBoothMinutes) == "number" then
 		S.autoResetBoothMinutes = math.clamp(math.floor(data.autoResetBoothMinutes), 1, 1440)
@@ -1788,6 +1884,703 @@ function F.claimBoothAndTeleport()
 	return false, tostring(errAny or "Failed to claim Booth")
 end
 
+function F.teleToPos(targetPos, lookAtPos)
+	if S.isDestroyed or typeof(targetPos) ~= "Vector3" then return false end
+	local char = LocalPlayer.Character
+	if not char then
+		pcall(function() char = LocalPlayer.CharacterAdded:Wait() end)
+	end
+	local hrp = char and (char:FindFirstChild("HumanoidRootPart") or char:WaitForChild("HumanoidRootPart", 3))
+	if not hrp then return false end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		if typeof(lookAtPos) == "Vector3" then
+			local flatLook = Vector3.new(lookAtPos.X, targetPos.Y, lookAtPos.Z)
+			if (flatLook - targetPos).Magnitude > 0.1 then
+				hrp.CFrame = CFrame.lookAt(targetPos, flatLook)
+			else
+				hrp.CFrame = CFrame.new(targetPos)
+			end
+		else
+			hrp.CFrame = CFrame.new(targetPos)
+		end
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+	end)
+	return true
+end
+
+function F.shouldAutoUnlockNewAcc(save)
+	if F.isInTradingPlaza() then return false end
+	save = save or F.getSave()
+	if type(save) ~= "table" then return false end
+	if rawget(save, "CastleUnlocked") ~= true then return true end
+	if (tonumber(rawget(save, "Rebirths")) or 0) >= 1 and rawget(save, "HasVisitedPlaza") ~= true then return true end
+	if S.wasBoothRunning or S.wasItemBoothRunning then return true end
+	return false
+end
+
+function F.findCastleKeyUid(save)
+	save = save or F.getSave()
+	local misc = save and rawget(save, "Inventory") and rawget(save.Inventory, "Misc")
+	if type(misc) ~= "table" then return nil end
+	for uid, d in pairs(misc) do
+		if type(d) == "table" and rawget(d, "id") == "Castle Key" then
+			return uid
+		end
+	end
+	return nil
+end
+
+function F.runAutoUnlockCastle(goPlaza)
+	if S.isDestroyed or S.isUnlockingCastle then return false end
+	if F.isInTradingPlaza() then
+		F.setStatus("Already inside Trading Plaza!", Color3.fromRGB(110, 231, 183))
+		return true
+	end
+	S.isUnlockingCastle = true
+	local okResult = false
+	local okErr, runRes = pcall(function()
+		local save = F.getSave()
+		if type(save) ~= "table" then
+			F.setStatus("Waiting for Save data to unlock Castle...", Color3.fromRGB(251, 191, 36))
+			return false
+		end
+
+		local rebirths = tonumber(rawget(save, "Rebirths")) or 0
+		if rebirths < 1 and not rawget(save, "CastleUnlocked") then
+			pcall(function()
+				local dirMod = ReplicatedStorage:FindFirstChild("Library") and require(ReplicatedStorage.Library.Directory)
+				local zList = {}
+				if dirMod and type(dirMod.Zones) == "table" then
+					for zId, zInfo in pairs(dirMod.Zones) do
+						if type(zInfo) == "table" and (zInfo.WorldNumber or 1) == 1 and (zInfo.ZoneNumber or 999) >= 2 and (zInfo.ZoneNumber or 999) <= 25 then
+							table.insert(zList, { id = zId, num = zInfo.ZoneNumber })
+						end
+					end
+					table.sort(zList, function(a, b) return a.num < b.num end)
+					local unlocked = rawget(save, "UnlockedZones") or {}
+					for _, z in ipairs(zList) do
+						if not unlocked[z.id] then
+							local okZ = F.invokeNet("Zones_RequestPurchase", z.id)
+							if not okZ then break end
+							task.wait(0.08)
+						end
+					end
+				end
+			end)
+			save = F.getSave() or save
+			local maxZone = 1
+			pcall(function()
+				local dirMod = ReplicatedStorage:FindFirstChild("Library") and require(ReplicatedStorage.Library.Directory)
+				local unlocked = rawget(save, "UnlockedZones") or {}
+				if dirMod and type(dirMod.Zones) == "table" then
+					for zId in pairs(unlocked) do
+						local zInfo = dirMod.Zones[zId]
+						if zInfo and (zInfo.WorldNumber or 1) == 1 and (zInfo.ZoneNumber or 0) > maxZone then
+							maxZone = zInfo.ZoneNumber
+						end
+					end
+				end
+			end)
+			if maxZone >= 25 then
+				F.setStatus("Teleporting to Rebirth 1 Shrine for Castle Key...", Color3.fromRGB(56, 189, 248))
+				pcall(function()
+					local z25 = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("25 | Tiki")
+					local machines = z25 and z25:FindFirstChild("INTERACT") and z25.INTERACT:FindFirstChild("Machines")
+					local shrine = machines and machines:FindFirstChild("RebirthShrine")
+					if shrine then F.teleToPos(shrine:GetPivot().Position + Vector3.new(0, 3, 6), shrine:GetPivot().Position); task.wait(0.25) end
+				end)
+				local okR = F.invokeNet("Rebirth_Request", "1")
+				if okR then
+					for _ = 1, 15 do
+						task.wait(0.25)
+						local sCheck = F.getSave()
+						if sCheck and (tonumber(rawget(sCheck, "Rebirths")) or 0) >= 1 then break end
+					end
+				end
+			end
+		end
+
+		save = F.getSave() or save
+		rebirths = tonumber(rawget(save, "Rebirths")) or 0
+		if not rawget(save, "CastleUnlocked") then
+			local unlocked = rawget(save, "UnlockedZones") or {}
+			if not unlocked["Colorful Forest"] then F.invokeNet("Zones_RequestPurchase", "Colorful Forest") end
+			if not unlocked["Castle"] then F.invokeNet("Zones_RequestPurchase", "Castle") end
+
+			local keyUid = F.findCastleKeyUid(save)
+			if not keyUid and rebirths < 1 then
+				F.setStatus("New account needs Zone 25 / Rebirth 1 to get Castle Key!", Color3.fromRGB(251, 191, 36))
+				return false
+			end
+
+			F.setStatus("Teleporting in front of Castle Gate...", Color3.fromRGB(56, 189, 248))
+			F.teleToPos(Vector3.new(530, 23.5, -268), Vector3.new(530, 23.5, -280))
+			local lockPos = nil
+			for _ = 1, 8 do
+				local map = workspace:FindFirstChild("Map")
+				local castle = map and map:FindFirstChild("3 | Castle")
+				local inter = castle and castle:FindFirstChild("INTERACT")
+				local hc = inter and inter:FindFirstChild("HappyCastle")
+				local lockObj = hc and hc:FindFirstChild("Lock")
+				local lockHolder = lockObj and lockObj:FindFirstChild("InteractHolder")
+				lockPos = (lockHolder and lockHolder.Position) or (lockObj and lockObj:GetPivot().Position)
+				if lockPos then break end
+				task.wait(0.15)
+			end
+			if lockPos then
+				local standY = math.clamp(lockPos.Y + 1, 20, 34)
+				F.teleToPos(Vector3.new(lockPos.X, standY, lockPos.Z + 7), lockPos)
+			end
+			task.wait(0.2)
+			F.setStatus("Unlocking Castle Gate with Castle Key...", Color3.fromRGB(56, 189, 248))
+			for _ = 1, 3 do
+				if S.isDestroyed then return false end
+				F.invokeNet("GuildCastle_UnlockGate")
+				task.wait(0.5)
+				local s2 = F.getSave()
+				if s2 and rawget(s2, "CastleUnlocked") == true then break end
+			end
+		end
+
+		save = F.getSave() or save
+		if not rawget(save, "CastleUnlocked") then
+			F.setStatus("Could not unlock Castle Gate (missing Castle Key or Zone 3)!", Color3.fromRGB(251, 191, 36))
+			return false
+		end
+
+		if goPlaza and (tonumber(rawget(save, "Rebirths")) or 0) >= 1 then
+			local map = workspace:FindFirstChild("Map")
+			local castle = map and map:FindFirstChild("3 | Castle")
+			local inter = castle and castle:FindFirstChild("INTERACT")
+			local tpPortal = inter and inter:FindFirstChild("TradingPlazaPortal")
+			local enterPart = tpPortal and tpPortal:FindFirstChild("Enter")
+			local tpPos = (enterPart and enterPart.Position) or Vector3.new(529.78, 22.5, -426.06)
+
+			F.setStatus("Castle unlocked! Teleporting into Trading Plaza...", Color3.fromRGB(110, 231, 183))
+			F.teleToPos(tpPos + Vector3.new(0, 2, 0), tpPos)
+			task.wait(0.25)
+			F.saveConfig(false)
+			F.queueSelfForTeleport()
+			local okTp = F.invokeNet("Travel to Trading Plaza")
+			if not okTp and type(S.TradingPlazaCmdsMod) == "table" and type(S.TradingPlazaCmdsMod.RequestTradingPlaza) == "function" then
+				pcall(S.TradingPlazaCmdsMod.RequestTradingPlaza)
+			end
+			return true
+		end
+		F.setStatus("Castle Gate unlocked!", Color3.fromRGB(110, 231, 183))
+		return true
+	end)
+	S.isUnlockingCastle = false
+	if okErr and runRes then okResult = true end
+	return okResult
+end
+
+-- Auto Claim Free Gifts
+function F.claimFreeGiftsAuto()
+	if S.isDestroyed or not S.autoClaimFreeGift then return 0 end
+	local save = F.getSave()
+	if type(save) ~= "table" or type(S.FreeGiftsDir) ~= "table" then return 0 end
+	local gTime = tonumber(rawget(save, "FreeGiftsTime")) or 0
+	local redeemedArr = rawget(save, "FreeGiftsRedeemed")
+	local redeemedSet = {}
+	if type(redeemedArr) == "table" then
+		for _, id in pairs(redeemedArr) do redeemedSet[id] = true end
+	end
+	local list = {}
+	for _, v in pairs(S.FreeGiftsDir) do
+		if type(v) == "table" and type(v.Id) == "number" then table.insert(list, v) end
+	end
+	table.sort(list, function(a, b) return a.Id < b.Id end)
+	local claimed = 0
+	for _, g in ipairs(list) do
+		if S.isDestroyed or not S.autoClaimFreeGift then break end
+		if not redeemedSet[g.Id] and gTime >= (tonumber(g.WaitTime) or 0) then
+			local okR = F.invokeNet("Redeem Free Gift", g.Id)
+			if okR then
+				claimed = claimed + 1
+				redeemedSet[g.Id] = true
+			end
+			task.wait(0.25)
+		end
+	end
+	if claimed > 0 and not S.isDestroyed then
+		F.setStatus(string.format("Free Gift: Auto claimed %d rewards!", claimed), Color3.fromRGB(110, 231, 183))
+	end
+	return claimed
+end
+
+-- Auto Buy & Consume Booth Slot Voucher up to 50 Slots when in Plaza with >= 20M Gems
+local function countOwnedBoothVouchers(save)
+	save = save or F.getSave()
+	local misc = save and rawget(save, "Inventory") and rawget(save.Inventory, "Misc")
+	if type(misc) ~= "table" then return 0 end
+	local tot = 0
+	for _, d in pairs(misc) do
+		if type(d) == "table" and rawget(d, "id") == "Booth Slot Voucher" then
+			tot = tot + math.max(1, math.floor(tonumber(rawget(d, "_am")) or 1))
+		end
+	end
+	return tot
+end
+
+local function consumeOwnedBoothVouchers()
+	local used = 0
+	for _ = 1, 55 do
+		if S.isDestroyed then break end
+		local save = F.getSave()
+		local curSlots = tonumber(save and rawget(save, "BoothSlots")) or 4
+		if curSlots >= Cfg.VOUCHER_TARGET_SLOTS then break end
+		if countOwnedBoothVouchers(save) <= 0 then break end
+		local okC, newSlots = F.invokeNet("BoothSlotVoucher_Consume")
+		if okC then
+			used = used + 1
+			F.setStatus(string.format("Used Voucher! Booth Slots: %s/50", tostring(newSlots or (curSlots + 1))), Color3.fromRGB(110, 231, 183))
+			F.updateBoothHeader()
+			task.wait(0.18)
+		else
+			break
+		end
+	end
+	return used
+end
+
+function F.autoBuyAndUseBoothVouchers()
+	if S.isDestroyed or not S.autoBuyVoucher or S.isBuyingVoucher or S.isHopping or S.isRejoining then return false end
+	if not F.isInTradingPlaza() then return false end
+	local save = F.getSave()
+	if type(save) ~= "table" then return false end
+	local curSlots = tonumber(rawget(save, "BoothSlots")) or 4
+	if curSlots >= Cfg.VOUCHER_TARGET_SLOTS then return false end
+
+	S.isBuyingVoucher = true
+	pcall(function()
+		consumeOwnedBoothVouchers()
+		save = F.getSave() or save
+		curSlots = tonumber(rawget(save, "BoothSlots")) or 4
+		if curSlots >= Cfg.VOUCHER_TARGET_SLOTS then return end
+
+		if F.getDiamonds() < Cfg.VOUCHER_TRIGGER_GEMS then return end
+		if (os.clock() - (S.lastVoucherAttemptAt or 0)) < 18 then return end
+		S.lastVoucherAttemptAt = os.clock()
+
+		local vRap = 40100
+		pcall(function()
+			if type(S.ItemsMod) == "table" and type(S.ItemsMod.Misc) == "function" then
+				local vObj = S.ItemsMod.Misc("Booth Slot Voucher")
+				if vObj and type(vObj.GetRAP) == "function" then
+					local r = vObj:GetRAP()
+					if type(r) == "number" and r > 0 then vRap = r end
+				end
+			end
+		end)
+		local maxUnitPrice = math.min(1000000, math.max(300000, math.floor(vRap * 8)))
+
+		local boothMap = F.getAllBoothsMap()
+		local offers = {}
+		if type(boothMap) == "table" then
+			for sellerPlr, pkt in pairs(boothMap) do
+				if sellerPlr ~= LocalPlayer and type(sellerPlr) == "userdata" and sellerPlr.Parent == Players and type(pkt) == "table" and type(pkt.Listings) == "table" then
+					for lUid, lData in pairs(pkt.Listings) do
+						if type(lData) == "table" and not rawget(lData, "Deleted") and not rawget(lData, "Sold") and not rawget(lData, "Removed") then
+							local it = rawget(lData, "Item")
+							local cost = tonumber(rawget(lData, "DiamondCost")) or math.huge
+							local idOk = false
+							if type(it) == "table" then
+								local okI, idv = pcall(it.GetId, it)
+								if okI and idv == "Booth Slot Voucher" then idOk = true end
+							end
+							if idOk and cost > 0 and cost <= maxUnitPrice then
+								local amt = 1
+								if type(it.GetAmount) == "function" then
+									local okA, av = pcall(it.GetAmount, it)
+									if okA and type(av) == "number" and av > 0 then amt = math.floor(av) end
+								end
+								table.insert(offers, { seller = sellerPlr, boothId = pkt.BoothID, uid = lUid, data = lData, cost = cost, amt = amt })
+							end
+						end
+					end
+				end
+			end
+		end
+		table.sort(offers, function(a, b) return a.cost < b.cost end)
+
+		local boughtAny = false
+		if #offers > 0 and type(S.LuaScannerMod) == "table" and type(S.BoothBuyFpMod) == "table" then
+			local boothsFolder = workspace:FindFirstChild("TradingPlaza") and workspace.TradingPlaza:FindFirstChild("BoothSpawns")
+			for _, off in ipairs(offers) do
+				if S.isDestroyed or not S.autoBuyVoucher then break end
+				save = F.getSave() or save
+				curSlots = tonumber(rawget(save, "BoothSlots")) or 4
+				local needed = Cfg.VOUCHER_TARGET_SLOTS - curSlots - countOwnedBoothVouchers(save)
+				if needed <= 0 then break end
+				local gems = F.getDiamonds()
+				local qty = math.min(needed, off.amt, math.floor(gems / off.cost))
+				if qty >= 1 then
+					if boothsFolder and off.boothId then
+						for _, bm in ipairs(boothsFolder:GetChildren()) do
+							if bm:GetAttribute("ID") == off.boothId then
+								F.teleToPos((bm:GetPivot() * CFrame.new(0, 0, -8)).Position, bm:GetPivot().Position)
+								task.wait(0.25)
+								break
+							end
+						end
+					end
+					local okP = F.invokeNet("Booths_RequestPurchase", off.seller.UserId, { [off.uid] = qty }, S.LuaScannerMod.Create(-1), { [off.uid] = S.BoothBuyFpMod.Of(off.data, qty) })
+					if okP then
+						boughtAny = true
+						F.setStatus(string.format("Bought %d Booth Slot Voucher (%s ea)!", qty, F.formatCompact(off.cost)), Color3.fromRGB(56, 189, 248))
+						task.wait(0.3)
+						consumeOwnedBoothVouchers()
+					end
+				end
+			end
+		end
+
+		save = F.getSave() or save
+		curSlots = tonumber(rawget(save, "BoothSlots")) or 4
+		local stillNeed = Cfg.VOUCHER_TARGET_SLOTS - curSlots - countOwnedBoothVouchers(save)
+		if stillNeed > 0 and F.getDiamonds() >= Cfg.VOUCHER_TRIGGER_GEMS and not boughtAny then
+			S.failedVoucherJobs[game.JobId] = os.clock() + 120
+			F.setStatus(string.format("Searching Booth Slot Voucher (Booth %d/50)...", curSlots), Color3.fromRGB(56, 189, 248))
+			local stackKey = "{\"id\":\"Booth Slot Voucher\"}"
+			local okS, res = F.invokeNet("TradingTerminal_Search", "Misc", stackKey, nil, false)
+			if okS and type(res) == "table" and res.job_id and res.place_id then
+				local pCost = tonumber(res.price)
+				local failExp = S.failedVoucherJobs[res.job_id] or 0
+				if res.job_id ~= game.JobId and os.clock() > failExp and (not pCost or pCost <= maxUnitPrice) then
+					S.isHopping = true
+					F.saveConfig(true)
+					F.queueSelfForTeleport()
+					local tpData = {
+						IsTerminalTeleport = true,
+						TargetBoothId = res.booth,
+						TerminalStackKey = stackKey,
+						TerminalClassName = "Misc",
+					}
+					pcall(function()
+						TeleportService:TeleportToPlaceInstance(res.place_id, res.job_id, LocalPlayer, nil, tpData)
+					end)
+					task.wait(4)
+					S.isHopping = false
+				end
+			end
+		end
+	end)
+	S.isBuyingVoucher = false
+	return true
+end
+
+-- Auto Open Gift / Lootbox / Exclusive Egg
+local KNOWN_OPEN_MISC = {
+	["Gift Bag"] = true, ["Large Gift Bag"] = true, ["Diamond Gift Bag"] = true,
+	["Charm Stone"] = true, ["Seed Bag"] = true, ["Mini Chest"] = true,
+	["Rainbow Mini Chest"] = true, ["Enchant Bundle"] = true, ["Large Enchant Bundle"] = true,
+	["Potion Bundle"] = true, ["Large Potion Bundle"] = true, ["Fruit Bundle"] = true,
+	["Toy Bundle"] = true, ["Flag Bundle"] = true, ["Global Event Gift"] = true,
+}
+
+local function isMiscItemOpenable(id)
+	if KNOWN_OPEN_MISC[id] then return true end
+	if S._miscOpenCache and S._miscOpenCache[id] ~= nil then return S._miscOpenCache[id] end
+	S._miscOpenCache = S._miscOpenCache or {}
+	local isOpen = false
+	local amFolder = ReplicatedStorage:FindFirstChild("Library") and ReplicatedStorage.Library:FindFirstChild("Client")
+		and ReplicatedStorage.Library.Client:FindFirstChild("UI") and ReplicatedStorage.Library.Client.UI:FindFirstChild("ActionMenu")
+		and ReplicatedStorage.Library.Client.UI.ActionMenu:FindFirstChild("Misc")
+	local mod = amFolder and amFolder:FindFirstChild(id, true)
+	if mod and mod:IsA("ModuleScript") then
+		if type(decompile) == "function" then
+			local okD, src = pcall(decompile, mod)
+			if okD and type(src) == "string" and string.find(src, "GiftBag_Open", 1, true) then
+				isOpen = true
+			end
+		else
+			local lid = string.lower(id)
+			if string.find(lid, "gift", 1, true) or string.find(lid, "bundle", 1, true) or string.find(lid, "chest", 1, true) or string.find(lid, "bag", 1, true) then
+				isOpen = true
+			end
+		end
+	end
+	S._miscOpenCache[id] = isOpen
+	return isOpen
+end
+
+function F.refreshOpenables()
+	local save = F.getSave()
+	local inv = save and rawget(save, "Inventory")
+	if type(inv) ~= "table" or type(S.ItemsMod) ~= "table" or type(S.ItemsMod.From) ~= "function" then
+		return false, 0
+	end
+	S.ownedOpenablesList, S.openableByKey, S.statsByOpenKey = {}, {}, {}
+	local totalAvail = 0
+	for _, catName in ipairs({ "Lootbox", "Misc", "Egg" }) do
+		local catTbl = rawget(inv, catName)
+		if type(catTbl) == "table" then
+			for uid, data in pairs(catTbl) do
+				if type(uid) == "string" and type(data) == "table" then
+					local id = rawget(data, "id")
+					if type(id) == "string" and id ~= "" then
+						local eligible = (catName ~= "Misc") or isMiscItemOpenable(id)
+						if eligible then
+							local okI, itemObj = pcall(S.ItemsMod.From, catName, data)
+							if okI and type(itemObj) == "table" then
+								local skip = false
+								if catName == "Lootbox" and type(itemObj.Directory) == "function" then
+									local okD, dirTbl = pcall(itemObj.Directory, itemObj)
+									if okD and type(dirTbl) == "table" and dirTbl.DisplayOnly == true then skip = true end
+								end
+								if not skip then
+									local tn = rawget(data, "tn")
+									local pt = rawget(data, "pt")
+									local sh = rawget(data, "sh")
+									local key = catName .. "::" .. id .. (tn and (":t" .. tostring(tn)) or "") .. (pt and (":p" .. tostring(pt)) or "") .. (sh and ":sh" or "")
+									local rec = S.openableByKey[key]
+									if not rec then
+										local dispName = id
+										if type(itemObj.GetName) == "function" then
+											local okN, n = pcall(itemObj.GetName, itemObj)
+											if okN and type(n) == "string" and n ~= "" then dispName = n end
+										end
+										local icon = ""
+										if type(itemObj.GetIcon) == "function" then
+											local okIc, ic = pcall(itemObj.GetIcon, itemObj)
+											if okIc then icon = F.normalizeAssetId(ic) end
+										end
+										local isInstant = false
+										if catName == "Lootbox" and type(itemObj.Directory) == "function" then
+											local okD, dirTbl = pcall(itemObj.Directory, itemObj)
+											if okD and type(dirTbl) == "table" and dirTbl.Instant == true then isInstant = true end
+										end
+										rec = {
+											key = key, cat = catName, id = id, displayName = dispName, icon = icon,
+											isInstant = isInstant, searchBlob = string.lower(catName .. " " .. id .. " " .. dispName),
+										}
+										S.openableByKey[key] = rec
+										table.insert(S.ownedOpenablesList, rec)
+									end
+									local st = S.statsByOpenKey[key]
+									if not st then
+										st = { total = 0, avail = 0, locked = 0 }
+										S.statsByOpenKey[key] = st
+									end
+									local am = math.max(1, math.floor(tonumber(rawget(data, "_am")) or 1))
+									local isLocked = rawget(data, "_lk") == true or rawget(data, "lk") == true
+									st.total = st.total + am
+									if isLocked then
+										st.locked = st.locked + am
+									else
+										st.avail = st.avail + am
+										totalAvail = totalAvail + am
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(S.ownedOpenablesList, function(a, b)
+		local sa = (S.statsByOpenKey[a.key] and S.statsByOpenKey[a.key].avail) or 0
+		local sb = (S.statsByOpenKey[b.key] and S.statsByOpenKey[b.key].avail) or 0
+		if (sa > 0) ~= (sb > 0) then return sa > 0 end
+		if a.cat ~= b.cat then return a.cat < b.cat end
+		return a.displayName < b.displayName
+	end)
+	return true, totalAvail
+end
+
+function F.toggleOpenEntry(entry)
+	local key = entry.key
+	local idx = S.openKeyMap[key]
+	if idx then
+		table.remove(S.openSelected, idx)
+		S.openKeyMap = {}
+		for i, it in ipairs(S.openSelected) do S.openKeyMap[it.key] = i end
+	else
+		table.insert(S.openSelected, { item = entry, key = key })
+		S.openKeyMap[key] = #S.openSelected
+	end
+	if not S.isOpenRunning and UI.OpenStartBtn then
+		UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected)
+	end
+	F.refreshAllPetLists()
+end
+
+function F.populateOpenList()
+	if S.isDestroyed or #S.openSlots == 0 then return end
+	local query = F.trim(string.lower(UI.OpenSearch and UI.OpenSearch.Text or ""))
+	local fKey = S.selectedOpenFilter or "all"
+	local matches = {}
+	for _, it in ipairs(S.ownedOpenablesList) do
+		local catOk = (fKey == "all") or (it.cat == fKey)
+		if catOk and (query == "" or string.find(it.searchBlob, query, 1, true)) then
+			table.insert(matches, it)
+			if #matches >= Cfg.MAX_RESULTS then break end
+		end
+	end
+	local shortMap = { Lootbox = "LOOT", Misc = "GIFT", Egg = "EGG" }
+	local colorMap = { Lootbox = Color3.fromRGB(234, 179, 8), Misc = Color3.fromRGB(16, 185, 129), Egg = Color3.fromRGB(168, 85, 247) }
+	for i = 1, Cfg.MAX_RESULTS do
+		local slot, entry = S.openSlots[i], matches[i]
+		if entry then
+			local st = S.statsByOpenKey[entry.key]
+			local avail = st and st.avail or 0
+			local locked = st and st.locked or 0
+			slot.entryRef, slot.Visible, slot.Button.Visible = entry, true, true
+			slot.Icon.Image = entry.icon or ""
+			slot.MutBadge.Text = shortMap[entry.cat] or "OPEN"
+			slot.MutBadge.BackgroundColor3 = colorMap[entry.cat] or Color3.fromRGB(244, 114, 182)
+			slot.CountLabel.Text = avail > 0 and ("x" .. F.formatNumber(avail)) or (locked > 0 and ("LOCKED (x" .. F.formatNumber(locked) .. ")") or "x0")
+			slot.CountLabel.TextColor3 = avail > 0 and Color3.fromRGB(110, 231, 183) or Color3.fromRGB(245, 158, 11)
+			local idx = S.openKeyMap[entry.key]
+			local isSel = (idx ~= nil)
+			slot.NameLabel.Text = (isSel and ("#" .. idx .. " ") or "") .. entry.displayName
+			slot.Button.BackgroundColor3 = isSel and Color3.fromRGB(48, 20, 44) or Color3.fromRGB(20, 27, 41)
+			local baseSt = isSel and Color3.fromRGB(244, 114, 182) or Color3.fromRGB(36, 48, 68)
+			slot.baseStrokeColor = baseSt
+			slot.Stroke.Color = baseSt
+		else
+			slot.entryRef, slot.Visible, slot.Button.Visible = nil, false, false
+		end
+	end
+end
+
+function F.stopAutoOpen()
+	S.openCancel = true
+	if S.openThread and coroutine.status(S.openThread) ~= "dead" then pcall(task.cancel, S.openThread) end
+	S.openThread, S.isOpenRunning = nil, false
+	if not S.isDestroyed and UI.OpenStartBtn then
+		UI.OpenStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(219, 39, 119)), ColorSequenceKeypoint.new(1, Color3.fromRGB(147, 51, 234)) })
+		UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected)
+		F.setStatus("Stopped Auto Open Gift/Egg.", Color3.fromRGB(251, 191, 36))
+	end
+end
+
+local function findNextOpenStack(rec)
+	local save = F.getSave()
+	local catTbl = save and rawget(save, "Inventory") and rawget(save.Inventory, rec.cat)
+	if type(catTbl) ~= "table" then return nil, 0, nil end
+	for uid, data in pairs(catTbl) do
+		if type(uid) == "string" and type(data) == "table" and not (rawget(data, "_lk") == true or rawget(data, "lk") == true) then
+			local id = rawget(data, "id")
+			if id == rec.id then
+				local tn = rawget(data, "tn")
+				local pt = rawget(data, "pt")
+				local sh = rawget(data, "sh")
+				local k = rec.cat .. "::" .. id .. (tn and (":t" .. tostring(tn)) or "") .. (pt and (":p" .. tostring(pt)) or "") .. (sh and ":sh" or "")
+				if k == rec.key then
+					local am = math.max(1, math.floor(tonumber(rawget(data, "_am")) or 1))
+					return uid, am, data
+				end
+			end
+		end
+	end
+	return nil, 0, nil
+end
+
+function F.startAutoOpen()
+	if S.isOpenRunning then F.stopAutoOpen() return end
+	if #S.openSelected == 0 then
+		F.setStatus("Select at least 1 Gift / Lootbox / Egg in Auto Open tab!", Color3.fromRGB(251, 191, 36))
+		return
+	end
+	S.isOpenRunning, S.openCancel = true, false
+	UI.OpenStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(185, 28, 28)), ColorSequenceKeypoint.new(1, Color3.fromRGB(225, 29, 72)) })
+	UI.OpenStartBtn.Text = "STOP AUTO OPEN"
+
+	S.openThread = task.spawn(function()
+		local openedTot, failStreak = 0, 0
+		while S.isOpenRunning and not S.openCancel and not S.isDestroyed do
+			local didWork = false
+			for _, sel in ipairs(S.openSelected) do
+				if not S.isOpenRunning or S.openCancel or S.isDestroyed then break end
+				local rec = sel.item
+				local uid, avail, rawData = findNextOpenStack(rec)
+				if uid and avail > 0 then
+					didWork = true
+					local okOp, errOp, batchAmt = false, nil, 1
+					if rec.cat == "Misc" then
+						if S.singleOpenMiscIds[rec.id] then
+							batchAmt = 1
+							okOp, errOp = F.invokeNet("GiftBag_Open", rec.id)
+						else
+							batchAmt = math.min(avail, 100)
+							if batchAmt > 1 then
+								okOp, errOp = F.invokeNet("GiftBag_Open", rec.id, batchAmt)
+								if not okOp then
+									S.singleOpenMiscIds[rec.id] = true
+									batchAmt = 1
+									okOp, errOp = F.invokeNet("GiftBag_Open", rec.id)
+								end
+							else
+								okOp, errOp = F.invokeNet("GiftBag_Open", rec.id)
+							end
+						end
+					elseif rec.cat == "Lootbox" then
+						local itemObj = type(S.ItemsMod) == "table" and S.ItemsMod.From and select(2, pcall(S.ItemsMod.From, "Lootbox", rawData))
+						if type(itemObj) == "table" and type(itemObj.SetUID) == "function" then
+							pcall(itemObj.SetUID, itemObj, uid)
+						end
+						batchAmt = rec.isInstant and math.min(avail, 50) or math.min(avail, 8)
+						if type(S.LootboxCmdsMod) == "table" and type(S.LootboxCmdsMod.Open) == "function" and type(itemObj) == "table" then
+							local okCall, r1, r2 = pcall(S.LootboxCmdsMod.Open, itemObj, batchAmt)
+							okOp = (okCall and r1 == true)
+							errOp = r2
+						end
+						if not okOp and (tostring(errOp or ""):find("space") or rec.isInstant) then
+							batchAmt = 1
+							local r1, r2 = F.invokeNet("KX_Release", uid, 1, nil)
+							okOp, errOp = (r1 == true), r2
+						end
+					elseif rec.cat == "Egg" then
+						for _, b in ipairs({ 8, 3, 1 }) do
+							if b <= avail then batchAmt = b; break end
+						end
+						if rec.id == "Dark Unit Egg" then
+							local r1, r2 = F.invokeNet("JB_Process", uid, batchAmt, nil)
+							okOp, errOp = (r1 == true), r2
+						elseif type(S.SignalMod) == "table" and type(S.SignalMod.Invoke) == "function" then
+							local okS, r1, r2 = pcall(S.SignalMod.Invoke, "Exclusive Eggs: Open", uid, batchAmt, true)
+							okOp, errOp = (okS and r1 == true), r2
+						end
+					end
+
+					if okOp then
+						failStreak = 0
+						openedTot = openedTot + batchAmt
+						F.setStatus(string.format("Auto Open: Opening %s (+%d | Total: %d)", rec.displayName, batchAmt, openedTot), Color3.fromRGB(244, 114, 182))
+						if openedTot % 50 == 0 then
+							F.refreshOpenables(); F.refreshAllPetLists()
+						end
+						task.wait(rec.cat == "Egg" and 0.12 or 0.03)
+					else
+						failStreak = failStreak + 1
+						local lerr = string.lower(tostring(errOp or ""))
+						if lerr:find("wait") or lerr:find("fast") or lerr:find("cooldown") or lerr:find("space") then
+							task.wait(0.25)
+						else
+							task.wait(0.15)
+						end
+						if failStreak >= 12 then break end
+					end
+				end
+			end
+			if not didWork or failStreak >= 12 then break end
+		end
+		S.isOpenRunning = false
+		if not S.isDestroyed then
+			UI.OpenStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(219, 39, 119)), ColorSequenceKeypoint.new(1, Color3.fromRGB(147, 51, 234)) })
+			UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected)
+			F.runScan()
+			F.setStatus(string.format("Auto Open finished: Opened %d items!", openedTot), Color3.fromRGB(110, 231, 183))
+		end
+	end)
+end
+
 -- Build Sidebar Glassmorphism UI
 do
 	local function mk(cls, parent, props, radius, strokeColor, pad)
@@ -1872,8 +2665,9 @@ do
 		{ key = "itembooth", label = "Item Booth", icon = "I", color = Color3.fromRGB(251, 146, 60), order = 2 },
 		{ key = "mail", label = "Auto Mailbox", icon = "M", color = Color3.fromRGB(192, 132, 252), order = 3 },
 		{ key = "trade", label = "Auto Trade", icon = "T", color = Color3.fromRGB(244, 114, 182), order = 4 },
-		{ key = "webhook", label = "Webhook", icon = "W", color = Color3.fromRGB(88, 101, 242), order = 5 },
-		{ key = "set", label = "Settings", icon = "S", color = Color3.fromRGB(129, 140, 248), order = 6 },
+		{ key = "open", label = "Auto Open", icon = "O", color = Color3.fromRGB(236, 72, 153), order = 5 },
+		{ key = "webhook", label = "Webhook", icon = "W", color = Color3.fromRGB(88, 101, 242), order = 6 },
+		{ key = "set", label = "Settings", icon = "S", color = Color3.fromRGB(129, 140, 248), order = 7 },
 	}
 	for i, nd in ipairs(navDefs) do
 		local btn, st = mk("TextButton", UI.Sidebar, {
@@ -1909,6 +2703,7 @@ do
 		itembooth = mk("Frame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, Visible = false }),
 		mail = mk("Frame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, Visible = false }),
 		trade = mk("Frame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, Visible = false }),
+		open = mk("Frame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, Visible = false }),
 		webhook = mk("ScrollingFrame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 320), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false }),
 		set = mk("ScrollingFrame", UI.PageArea, { Size = pageH, BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 360), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false }),
 	}
@@ -2066,13 +2861,59 @@ do
 		UI.ItemBoothStartBtn = mk("TextButton", UI.Pages.itembooth, { Position = UDim2.fromOffset(0, 294), Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "START AUTO ITEM BOOTH (0 SELECTED)", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 13, AutoButtonColor = false, ZIndex = 3 }, 9)
 	end
 
+	-- 1C. AUTO OPEN GIFT - EGG PAGE
+	do
+		local oSearchRow = mk("Frame", UI.Pages.open, { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
+		UI.OpenSearch = mk("TextBox", oSearchRow, { Size = UDim2.new(1, -60, 1, 0), BackgroundColor3 = Color3.fromRGB(9, 13, 20), Font = Enum.Font.Gotham, PlaceholderText = "Search Gift Bag, Lootbox, Exclusive Egg, Bundle...", PlaceholderColor3 = Color3.fromRGB(96, 110, 132), Text = "", TextColor3 = Color3.fromRGB(240, 245, 255), TextSize = 11, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left }, 8, Color3.fromRGB(48, 60, 80), { 0, 0, 8, 8 })
+		UI.OpenScanBtn = mk("TextButton", oSearchRow, { Position = UDim2.new(1, -54, 0, 0), Size = UDim2.fromOffset(54, 30), BackgroundColor3 = Color3.fromRGB(2, 132, 199), Font = Enum.Font.GothamBold, Text = "Scan", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 8)
+
+		UI.OpenFilterScroll = mk("ScrollingFrame", UI.Pages.open, { Position = UDim2.fromOffset(0, 36), Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = Color3.fromRGB(9, 13, 20), BorderSizePixel = 0, ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.X, CanvasSize = UDim2.fromOffset(0, 0) }, 7, Color3.fromRGB(36, 48, 68), { 3, 3, 4, 4 })
+		local ofLay = mk("UIListLayout", UI.OpenFilterScroll, { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) })
+		F.trackConn(ofLay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() UI.OpenFilterScroll.CanvasSize = UDim2.fromOffset(ofLay.AbsoluteContentSize.X + 8, 0) end))
+
+		local orScroll = mk("ScrollingFrame", UI.Pages.open, { Position = UDim2.fromOffset(0, 70), Size = UDim2.new(1, 0, 0, 182), BackgroundColor3 = Color3.fromRGB(9, 13, 20), BorderSizePixel = 0, ScrollBarThickness = 4, ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 0) }, 8, Color3.fromRGB(36, 48, 68), { 4, 4, 4, 6 })
+		local orLay = mk("UIListLayout", orScroll, { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 4) })
+		F.trackConn(orLay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() orScroll.CanvasSize = UDim2.fromOffset(0, orLay.AbsoluteContentSize.Y + 8) end))
+
+		for i = 1, Cfg.MAX_RESULTS do
+			local row, st = mk("TextButton", orScroll, { Name = "OpenSlot_" .. i, LayoutOrder = i, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(20, 27, 41), BorderSizePixel = 0, Text = "", AutoButtonColor = false, Visible = false }, 6, Color3.fromRGB(36, 48, 68))
+			local icon = mk("ImageLabel", row, { Position = UDim2.fromOffset(4, 2), Size = UDim2.fromOffset(30, 30), BackgroundColor3 = Color3.fromRGB(12, 16, 24), BorderSizePixel = 0, ScaleType = Enum.ScaleType.Fit, Image = "" }, 5)
+			local badge = mk("TextLabel", row, { Position = UDim2.fromOffset(38, 7), Size = UDim2.fromOffset(50, 20), BackgroundColor3 = Color3.fromRGB(244, 114, 182), Font = Enum.Font.GothamBold, Text = "GIFT", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 9 }, 4)
+			local nameL = mk("TextLabel", row, { Position = UDim2.fromOffset(93, 0), Size = UDim2.new(1, -186, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "", TextColor3 = Color3.fromRGB(236, 242, 250), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+			local cntL = mk("TextLabel", row, { Position = UDim2.new(1, -90, 0, 0), Size = UDim2.fromOffset(84, 34), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "", TextColor3 = Color3.fromRGB(110, 231, 183), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right })
+			local slot = { Button = row, Stroke = st, Icon = icon, MutBadge = badge, NameLabel = nameL, CountLabel = cntL, entryRef = nil, Visible = false }
+			S.openSlots[i] = slot
+			F.trackConn(row.MouseEnter:Connect(function() st.Color = Color3.fromRGB(244, 114, 182) end))
+			F.trackConn(row.MouseLeave:Connect(function() st.Color = slot.baseStrokeColor or Color3.fromRGB(36, 48, 68) end))
+			F.trackConn(row.MouseButton1Click:Connect(function()
+				if S.isOpenRunning or not slot.entryRef then return end
+				F.toggleOpenEntry(slot.entryRef)
+			end))
+		end
+
+		local oBar = mk("Frame", UI.Pages.open, { Position = UDim2.fromOffset(0, 258), Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1 })
+		UI.OpenSelectAllBtn = mk("TextButton", oBar, { Size = UDim2.new(0.5, -3, 1, 0), BackgroundColor3 = Color3.fromRGB(30, 58, 92), Font = Enum.Font.GothamBold, Text = "Select All Available", TextColor3 = Color3.fromRGB(186, 230, 253), TextSize = 11, AutoButtonColor = false }, 7)
+		UI.OpenClearSelBtn = mk("TextButton", oBar, { Position = UDim2.new(0.5, 3, 0, 0), Size = UDim2.new(0.5, -3, 1, 0), BackgroundColor3 = Color3.fromRGB(50, 40, 52), Font = Enum.Font.GothamBold, Text = "Unselect All", TextColor3 = Color3.fromRGB(245, 200, 210), TextSize = 11, AutoButtonColor = false }, 7)
+
+		local oBg = mk("Frame", UI.Pages.open, { Position = UDim2.fromOffset(0, 294), Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0, ZIndex = 1 }, 9)
+		UI.OpenStartGrad = Instance.new("UIGradient")
+		UI.OpenStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(219, 39, 119)), ColorSequenceKeypoint.new(1, Color3.fromRGB(147, 51, 234)) })
+		UI.OpenStartGrad.Parent = oBg
+		UI.OpenStartBtn = mk("TextButton", UI.Pages.open, { Position = UDim2.fromOffset(0, 294), Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "OPEN ALL SELECTED (0 TYPES)", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 13, AutoButtonColor = false, ZIndex = 3 }, 9)
+	end
+
 	-- 2. MAILBOX PAGE
 	UI.MailSearch, UI.MailScanBtn, UI.MailEqBtn, UI.MailFilterScroll = buildPetPickerInto(UI.Pages.mail, S.mailSlots, 114, function(entry)
 		if S.isMailRunning then return end
 		S.mailSelected = entry
 		F.refreshAllPetLists()
-		F.setStatus(string.format("Mailbox selected: [%s] %s", F.getMutationMeta(entry.mutKey).label, entry.pet.displayName), Color3.fromRGB(56, 189, 248))
+		if entry.kind == "item" and entry.item then
+			F.setStatus(string.format("Mailbox selected: [%s] %s", F.getItemCatMeta(entry.item.cat).short, entry.item.displayName), Color3.fromRGB(56, 189, 248))
+		else
+			F.setStatus(string.format("Mailbox selected: [%s] %s", F.getMutationMeta(entry.mutKey).label, entry.pet.displayName), Color3.fromRGB(56, 189, 248))
+		end
 	end)
+	if UI.MailSearch then UI.MailSearch.PlaceholderText = "Search Pet / Enchant / Potion..." end
 	local mCtrl = mk("Frame", UI.Pages.mail, { Position = UDim2.fromOffset(0, 190), Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1 })
 	UI.MailModeBtn = mk("TextButton", mCtrl, { Size = UDim2.fromOffset(96, 28), BackgroundColor3 = Color3.fromRGB(180, 83, 9), Font = Enum.Font.GothamBold, Text = "Mode: Multi", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 10, AutoButtonColor = false }, 7)
 	mk("TextLabel", mCtrl, { Position = UDim2.fromOffset(102, 0), Size = UDim2.fromOffset(22, 28), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "Qty:", TextColor3 = Color3.fromRGB(205, 215, 232), TextSize = 11 })
@@ -2114,8 +2955,13 @@ do
 	UI.TradeSearch, UI.TradeScanBtn, UI.TradeEqBtn, UI.TradeFilterScroll = buildPetPickerInto(UI.Pages.trade, S.tradeSlots, 126, function(entry)
 		S.tradeSelected = entry
 		F.refreshAllPetLists()
-		F.setStatus(string.format("Trade selected: [%s] %s", F.getMutationMeta(entry.mutKey).label, entry.pet.displayName), Color3.fromRGB(167, 139, 250))
+		if entry.kind == "item" and entry.item then
+			F.setStatus(string.format("Trade selected: [%s] %s", F.getItemCatMeta(entry.item.cat).short, entry.item.displayName), Color3.fromRGB(167, 139, 250))
+		else
+			F.setStatus(string.format("Trade selected: [%s] %s", F.getMutationMeta(entry.mutKey).label, entry.pet.displayName), Color3.fromRGB(167, 139, 250))
+		end
 	end)
+	if UI.TradeSearch then UI.TradeSearch.PlaceholderText = "Search Pet / Enchant / Potion..." end
 	UI.InTradeScroll = mk("ScrollingFrame", UI.Pages.trade, { Position = UDim2.fromOffset(0, 200), Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Color3.fromRGB(14, 18, 30), BorderSizePixel = 0, ScrollBarThickness = 2, ScrollingDirection = Enum.ScrollingDirection.X, CanvasSize = UDim2.fromOffset(0, 0) }, 8, Color3.fromRGB(88, 60, 150), { 4, 4, 6, 6 })
 	local inTradeLay = mk("UIListLayout", UI.InTradeScroll, { FillDirection = Enum.FillDirection.Horizontal, SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 6) })
 	F.trackConn(inTradeLay:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
@@ -2131,8 +2977,13 @@ do
 		local qb = mk("TextButton", tQtyRow, { Position = UDim2.fromOffset(118 + (qi - 1) * 44, 0), Size = UDim2.fromOffset(40, 28), BackgroundColor3 = Color3.fromRGB(30, 41, 59), Font = Enum.Font.GothamBold, Text = qv, TextColor3 = Color3.fromRGB(220, 230, 245), TextSize = 10, AutoButtonColor = false }, 7)
 		F.trackConn(qb.MouseButton1Click:Connect(function()
 			if qv == "Max" and S.tradeSelected then
-				local st = S.statsByPetAndMut[S.tradeSelected.pet.lowerId] and S.statsByPetAndMut[S.tradeSelected.pet.lowerId][S.tradeSelected.mutKey]
-				UI.TradeQtyBox.Text = tostring(st and st.avail or 1)
+				if S.tradeSelected.kind == "item" and S.tradeSelected.item then
+					local st = S.statsByItemKey[S.tradeSelected.key]
+					UI.TradeQtyBox.Text = tostring(st and st.avail or 1)
+				elseif S.tradeSelected.pet then
+					local st = S.statsByPetAndMut[S.tradeSelected.pet.lowerId] and S.statsByPetAndMut[S.tradeSelected.pet.lowerId][S.tradeSelected.mutKey]
+					UI.TradeQtyBox.Text = tostring(st and st.avail or 1)
+				end
 			else UI.TradeQtyBox.Text = qv end
 		end))
 	end
@@ -2183,13 +3034,27 @@ do
 	UI.ResetMinBox = mk("TextBox", rowReset, { Position = UDim2.new(1, -140, 0.5, -11), Size = UDim2.fromOffset(56, 22), BackgroundColor3 = Color3.fromRGB(9, 13, 20), Font = Enum.Font.GothamBold, PlaceholderText = "30", Text = "30", TextColor3 = Color3.fromRGB(244, 114, 182), TextSize = 11, ClearTextOnFocus = false }, 6, Color3.fromRGB(72, 46, 116))
 	UI.AutoResetBoothBtn = mk("TextButton", rowReset, { Position = UDim2.new(1, -76, 0.5, -11), Size = UDim2.fromOffset(64, 22), BackgroundColor3 = Color3.fromRGB(88, 46, 54), Font = Enum.Font.GothamBold, Text = "OFF", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 6)
 
-	local sBtns = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 206), Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 })
+	local rowCastle = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 206), Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(20, 27, 41), BorderSizePixel = 0 }, 9, Color3.fromRGB(36, 48, 68))
+	mk("TextLabel", rowCastle, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -90, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "Auto Fly Unlock Castle -> Plaza (New Acc)", TextColor3 = Color3.fromRGB(220, 230, 246), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.AutoUnlockCastleBtn = mk("TextButton", rowCastle, { Position = UDim2.new(1, -76, 0.5, -11), Size = UDim2.fromOffset(64, 22), BackgroundColor3 = Color3.fromRGB(88, 46, 54), Font = Enum.Font.GothamBold, Text = "OFF", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 6)
+
+	UI.UnlockCastleNowBtn = mk("TextButton", UI.Pages.set, { Position = UDim2.fromOffset(0, 246), Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = Color3.fromRGB(14, 116, 144), Font = Enum.Font.GothamBold, Text = "Fly Unlock Castle + Go Plaza Now", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, AutoButtonColor = false }, 8)
+
+	local rowFreeGift = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 282), Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(20, 27, 41), BorderSizePixel = 0 }, 9, Color3.fromRGB(36, 48, 68))
+	mk("TextLabel", rowFreeGift, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -90, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "Auto Claim Free Gifts (Online rewards)", TextColor3 = Color3.fromRGB(220, 230, 246), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.AutoClaimFreeGiftBtn = mk("TextButton", rowFreeGift, { Position = UDim2.new(1, -76, 0.5, -11), Size = UDim2.fromOffset(64, 22), BackgroundColor3 = Color3.fromRGB(16, 185, 129), Font = Enum.Font.GothamBold, Text = "ON", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 6)
+
+	local rowVoucher = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 322), Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = Color3.fromRGB(20, 27, 41), BorderSizePixel = 0 }, 9, Color3.fromRGB(36, 48, 68))
+	mk("TextLabel", rowVoucher, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -90, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamSemibold, Text = "Auto Buy & Use Booth Vouchers (50 Slots, >=20m)", TextColor3 = Color3.fromRGB(220, 230, 246), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
+	UI.AutoBuyVoucherBtn = mk("TextButton", rowVoucher, { Position = UDim2.new(1, -76, 0.5, -11), Size = UDim2.fromOffset(64, 22), BackgroundColor3 = Color3.fromRGB(16, 185, 129), Font = Enum.Font.GothamBold, Text = "ON", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 6)
+
+	local sBtns = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 362), Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1 })
 	UI.HopNowBtn = mk("TextButton", sBtns, { Size = UDim2.new(0.5, -4, 1, 0), BackgroundColor3 = Color3.fromRGB(180, 83, 9), Font = Enum.Font.GothamBold, Text = "Hop Now", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, AutoButtonColor = false }, 8)
 	UI.SaveNowBtn = mk("TextButton", sBtns, { Position = UDim2.new(0.5, 4, 0, 0), Size = UDim2.new(0.5, -4, 1, 0), BackgroundColor3 = Color3.fromRGB(2, 132, 199), Font = Enum.Font.GothamBold, Text = "Save Config", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 12, AutoButtonColor = false }, 8)
 
-	mk("TextLabel", UI.Pages.set, { Position = UDim2.fromOffset(0, 244), Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = Color3.fromRGB(9, 13, 20), Font = Enum.Font.Gotham, Text = "Always enabled in background:\n• Auto-save Config per username (" .. Cfg.CONFIG_FILE .. ")\n• Auto-claim Booth & resume on Rejoin/Hop • Auto-rejoin on disconnect • Wait for game load.", TextColor3 = Color3.fromRGB(145, 165, 192), TextSize = 10, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center }, 8, Color3.fromRGB(34, 44, 60), { 4, 4, 10, 10 })
+	mk("TextLabel", UI.Pages.set, { Position = UDim2.fromOffset(0, 400), Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = Color3.fromRGB(9, 13, 20), Font = Enum.Font.Gotham, Text = "Always enabled in background:\n• Auto-save Config per username (" .. Cfg.CONFIG_FILE .. ")\n• Auto-claim Booth & resume on Rejoin/Hop • Auto-rejoin on disconnect • Wait for game load.", TextColor3 = Color3.fromRGB(145, 165, 192), TextSize = 10, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center }, 8, Color3.fromRGB(34, 44, 60), { 4, 4, 10, 10 })
 
-	local dcCard = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 306), Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Color3.fromRGB(24, 28, 52), BorderSizePixel = 0 }, 9, Color3.fromRGB(88, 101, 242))
+	local dcCard = mk("Frame", UI.Pages.set, { Position = UDim2.fromOffset(0, 462), Size = UDim2.new(1, 0, 0, 36), BackgroundColor3 = Color3.fromRGB(24, 28, 52), BorderSizePixel = 0 }, 9, Color3.fromRGB(88, 101, 242))
 	mk("TextLabel", dcCard, { Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -104, 1, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamBold, Text = "Discord: " .. Cfg.DISCORD_URL, TextColor3 = Color3.fromRGB(210, 218, 255), TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd })
 	UI.DiscordCopyBtn = mk("TextButton", dcCard, { Position = UDim2.new(1, -92, 0.5, -13), Size = UDim2.fromOffset(82, 26), BackgroundColor3 = Color3.fromRGB(88, 101, 242), Font = Enum.Font.GothamBold, Text = "Copy Link", TextColor3 = Color3.fromRGB(255, 255, 255), TextSize = 11, AutoButtonColor = false }, 6)
 
@@ -2308,21 +3173,49 @@ function F.refreshSidePanel()
 	elseif S.activeTab == "mail" then
 		UI.SideTitle.Text = "SELECTED • MAILBOX"
 		UI.SideTitle.TextColor3 = Color3.fromRGB(56, 189, 248)
-		if S.mailSelected and S.mailSelected.pet then
-			local st = S.statsByPetAndMut[S.mailSelected.pet.lowerId] and S.statsByPetAndMut[S.mailSelected.pet.lowerId][S.mailSelected.mutKey]
-			local avail = st and st.avail or 0
-			table.insert(cards, { pet = S.mailSelected.pet, mutKey = S.mailSelected.mutKey, sub = "Available: x" .. F.formatNumber(avail) })
+		if S.mailSelected then
+			if S.mailSelected.kind == "item" and S.mailSelected.item then
+				local st = S.statsByItemKey[S.mailSelected.key]
+				local avail = st and st.avail or 0
+				local catMeta = F.getItemCatMeta(S.mailSelected.item.cat)
+				table.insert(cards, { icon = S.mailSelected.item.icon, displayName = S.mailSelected.item.displayName, short = catMeta.short, color = catMeta.color, sub = "Available: x" .. F.formatNumber(avail) })
+			elseif S.mailSelected.pet then
+				local st = S.statsByPetAndMut[S.mailSelected.pet.lowerId] and S.statsByPetAndMut[S.mailSelected.pet.lowerId][S.mailSelected.mutKey]
+				local avail = st and st.avail or 0
+				table.insert(cards, { pet = S.mailSelected.pet, mutKey = S.mailSelected.mutKey, sub = "Available: x" .. F.formatNumber(avail) })
+			end
 		end
 	elseif S.activeTab == "trade" then
 		UI.SideTitle.Text = "SELECTED • TRADE"
 		UI.SideTitle.TextColor3 = Color3.fromRGB(167, 139, 250)
-		if S.tradeSelected and S.tradeSelected.pet then
-			local st = S.statsByPetAndMut[S.tradeSelected.pet.lowerId] and S.statsByPetAndMut[S.tradeSelected.pet.lowerId][S.tradeSelected.mutKey]
-			local avail = st and st.avail or 0
-			local _, byKey = F.getInTradePetMap()
-			local inN = byKey[S.tradeSelected.pet.lowerId .. "::" .. S.tradeSelected.mutKey] or 0
-			local sub = inN > 0 and string.format("In Trade: %d • Left: %d", inN, math.max(0, avail - inN)) or ("Available: x" .. F.formatNumber(avail))
-			table.insert(cards, { pet = S.tradeSelected.pet, mutKey = S.tradeSelected.mutKey, sub = sub })
+		if S.tradeSelected then
+			local _, byKey, itemByKey = F.getInTradePetMap()
+			if S.tradeSelected.kind == "item" and S.tradeSelected.item then
+				local st = S.statsByItemKey[S.tradeSelected.key]
+				local avail = st and st.avail or 0
+				local inN = (itemByKey and itemByKey[S.tradeSelected.key]) or 0
+				local sub = inN > 0 and string.format("In Trade: %d • Left: %d", inN, math.max(0, avail - inN)) or ("Available: x" .. F.formatNumber(avail))
+				local catMeta = F.getItemCatMeta(S.tradeSelected.item.cat)
+				table.insert(cards, { icon = S.tradeSelected.item.icon, displayName = S.tradeSelected.item.displayName, short = catMeta.short, color = catMeta.color, sub = sub })
+			elseif S.tradeSelected.pet then
+				local st = S.statsByPetAndMut[S.tradeSelected.pet.lowerId] and S.statsByPetAndMut[S.tradeSelected.pet.lowerId][S.tradeSelected.mutKey]
+				local avail = st and st.avail or 0
+				local inN = byKey[S.tradeSelected.pet.lowerId .. "::" .. S.tradeSelected.mutKey] or 0
+				local sub = inN > 0 and string.format("In Trade: %d • Left: %d", inN, math.max(0, avail - inN)) or ("Available: x" .. F.formatNumber(avail))
+				table.insert(cards, { pet = S.tradeSelected.pet, mutKey = S.tradeSelected.mutKey, sub = sub })
+			end
+		end
+	elseif S.activeTab == "open" then
+		UI.SideTitle.Text = string.format("SELECTED • OPEN (%d)", #S.openSelected)
+		UI.SideTitle.TextColor3 = Color3.fromRGB(244, 114, 182)
+		local shortMap = { Lootbox = "LOOT", Misc = "GIFT", Egg = "EGG" }
+		local colorMap = { Lootbox = Color3.fromRGB(234, 179, 8), Misc = Color3.fromRGB(16, 185, 129), Egg = Color3.fromRGB(168, 85, 247) }
+		for idx, sel in ipairs(S.openSelected) do
+			if sel and sel.item then
+				local st = S.statsByOpenKey[sel.key]
+				local avail = st and st.avail or 0
+				table.insert(cards, { icon = sel.item.icon, displayName = sel.item.displayName, short = shortMap[sel.item.cat] or "OPEN", color = colorMap[sel.item.cat] or Color3.fromRGB(244, 114, 182), sub = string.format("#%d • Available: x%s", idx, F.formatNumber(avail)), removeOpenIdx = idx })
+			end
 		end
 	else
 		UI.SideTitle.Text = "SELECTED OVERVIEW"
@@ -2334,11 +3227,27 @@ function F.refreshSidePanel()
 			local catMeta = F.getItemCatMeta(S.itemSelected[1].item.cat)
 			table.insert(cards, { icon = S.itemSelected[1].item.icon, displayName = S.itemSelected[1].item.displayName, short = catMeta.short, color = catMeta.color, sub = string.format("Item Booth: %d types", #S.itemSelected) })
 		end
-		if S.mailSelected and S.mailSelected.pet then
-			table.insert(cards, { pet = S.mailSelected.pet, mutKey = S.mailSelected.mutKey, sub = "Mailbox selected" })
+		if S.mailSelected then
+			if S.mailSelected.kind == "item" and S.mailSelected.item then
+				local catMeta = F.getItemCatMeta(S.mailSelected.item.cat)
+				table.insert(cards, { icon = S.mailSelected.item.icon, displayName = S.mailSelected.item.displayName, short = catMeta.short, color = catMeta.color, sub = "Mailbox selected" })
+			elseif S.mailSelected.pet then
+				table.insert(cards, { pet = S.mailSelected.pet, mutKey = S.mailSelected.mutKey, sub = "Mailbox selected" })
+			end
 		end
-		if S.tradeSelected and S.tradeSelected.pet then
-			table.insert(cards, { pet = S.tradeSelected.pet, mutKey = S.tradeSelected.mutKey, sub = "Trade selected" })
+		if S.tradeSelected then
+			if S.tradeSelected.kind == "item" and S.tradeSelected.item then
+				local catMeta = F.getItemCatMeta(S.tradeSelected.item.cat)
+				table.insert(cards, { icon = S.tradeSelected.item.icon, displayName = S.tradeSelected.item.displayName, short = catMeta.short, color = catMeta.color, sub = "Trade selected" })
+			elseif S.tradeSelected.pet then
+				table.insert(cards, { pet = S.tradeSelected.pet, mutKey = S.tradeSelected.mutKey, sub = "Trade selected" })
+			end
+		end
+		if #S.openSelected > 0 and S.openSelected[1].item then
+			local shortMap = { Lootbox = "LOOT", Misc = "GIFT", Egg = "EGG" }
+			local colorMap = { Lootbox = Color3.fromRGB(234, 179, 8), Misc = Color3.fromRGB(16, 185, 129), Egg = Color3.fromRGB(168, 85, 247) }
+			local it = S.openSelected[1].item
+			table.insert(cards, { icon = it.icon, displayName = it.displayName, short = shortMap[it.cat] or "OPEN", color = colorMap[it.cat] or Color3.fromRGB(244, 114, 182), sub = string.format("Auto Open: %d types", #S.openSelected) })
 		end
 	end
 
@@ -2364,7 +3273,7 @@ function F.refreshSidePanel()
 		local icr = Instance.new("UICorner"); icr.CornerRadius = UDim.new(0, 6); icr.Parent = img
 
 		local nameL = Instance.new("TextLabel")
-		nameL.Position = UDim2.fromOffset(46, 4); nameL.Size = UDim2.new(1, (c.removeIdx or c.removeItemIdx) and -72 or -50, 0, 17)
+		nameL.Position = UDim2.fromOffset(46, 4); nameL.Size = UDim2.new(1, (c.removeIdx or c.removeItemIdx or c.removeOpenIdx) and -72 or -50, 0, 17)
 		nameL.BackgroundTransparency = 1; nameL.Font = Enum.Font.GothamBold
 		nameL.Text = "[" .. bShort .. "] " .. (c.displayName or c.pet.displayName)
 		nameL.TextColor3 = Color3.fromRGB(238, 244, 255); nameL.TextSize = 10
@@ -2372,14 +3281,14 @@ function F.refreshSidePanel()
 		nameL.Parent = card
 
 		local subL = Instance.new("TextLabel")
-		subL.Position = UDim2.fromOffset(46, 22); subL.Size = UDim2.new(1, (c.removeIdx or c.removeItemIdx) and -72 or -50, 0, 18)
+		subL.Position = UDim2.fromOffset(46, 22); subL.Size = UDim2.new(1, (c.removeIdx or c.removeItemIdx or c.removeOpenIdx) and -72 or -50, 0, 18)
 		subL.BackgroundTransparency = 1; subL.Font = Enum.Font.GothamSemibold
 		subL.Text = c.sub
 		subL.TextColor3 = Color3.fromRGB(110, 231, 183); subL.TextSize = 10
 		subL.TextXAlignment = Enum.TextXAlignment.Left; subL.TextTruncate = Enum.TextTruncate.AtEnd
 		subL.Parent = card
 
-		if c.removeIdx or c.removeItemIdx then
+		if c.removeIdx or c.removeItemIdx or c.removeOpenIdx then
 			local rmBtn = Instance.new("TextButton")
 			rmBtn.Position = UDim2.new(1, -24, 0.5, -10); rmBtn.Size = UDim2.fromOffset(18, 20)
 			rmBtn.BackgroundColor3 = Color3.fromRGB(140, 48, 58); rmBtn.Font = Enum.Font.GothamBold
@@ -2387,7 +3296,13 @@ function F.refreshSidePanel()
 			rmBtn.Parent = card
 			local rcr = Instance.new("UICorner"); rcr.CornerRadius = UDim.new(0, 4); rcr.Parent = rmBtn
 			rmBtn.MouseButton1Click:Connect(function()
-				if c.removeItemIdx then
+				if c.removeOpenIdx then
+					if S.isOpenRunning then return end
+					table.remove(S.openSelected, c.removeOpenIdx)
+					S.openKeyMap = {}
+					for idx2, it in ipairs(S.openSelected) do S.openKeyMap[it.key] = idx2 end
+					if UI.OpenStartBtn then UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected) end
+				elseif c.removeItemIdx then
 					if S.isItemBoothRunning then return end
 					table.remove(S.itemSelected, c.removeItemIdx)
 					S.itemKeyMap = {}
@@ -2428,7 +3343,8 @@ function F.switchTab(key)
 	if key == "booth" and #S.boothSlots > 0 then F.populateList(S.boothSlots, UI.BoothSearch, "booth")
 	elseif key == "itembooth" and #S.itemSlots > 0 then F.populateItemList()
 	elseif key == "mail" and #S.mailSlots > 0 then F.populateList(S.mailSlots, UI.MailSearch, "mail")
-	elseif key == "trade" and #S.tradeSlots > 0 then F.populateList(S.tradeSlots, UI.TradeSearch, "trade") end
+	elseif key == "trade" and #S.tradeSlots > 0 then F.populateList(S.tradeSlots, UI.TradeSearch, "trade")
+	elseif key == "open" and #S.openSlots > 0 then F.populateOpenList() end
 end
 
 function F.syncSettingsUI()
@@ -2438,6 +3354,18 @@ function F.syncSettingsUI()
 	if UI.AutoClaimMailBtn then
 		UI.AutoClaimMailBtn.Text = S.autoClaimMail and "ON" or "OFF"
 		UI.AutoClaimMailBtn.BackgroundColor3 = S.autoClaimMail and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(88, 46, 54)
+	end
+	if UI.AutoUnlockCastleBtn then
+		UI.AutoUnlockCastleBtn.Text = S.autoUnlockCastle and "ON" or "OFF"
+		UI.AutoUnlockCastleBtn.BackgroundColor3 = S.autoUnlockCastle and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(88, 46, 54)
+	end
+	if UI.AutoClaimFreeGiftBtn then
+		UI.AutoClaimFreeGiftBtn.Text = S.autoClaimFreeGift and "ON" or "OFF"
+		UI.AutoClaimFreeGiftBtn.BackgroundColor3 = S.autoClaimFreeGift and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(88, 46, 54)
+	end
+	if UI.AutoBuyVoucherBtn then
+		UI.AutoBuyVoucherBtn.Text = S.autoBuyVoucher and "ON" or "OFF"
+		UI.AutoBuyVoucherBtn.BackgroundColor3 = S.autoBuyVoucher and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(88, 46, 54)
 	end
 	if UI.AutoResetBoothBtn then
 		UI.AutoResetBoothBtn.Text = S.autoResetBoothEnabled and "ON" or "OFF"
@@ -2499,23 +3427,49 @@ end
 
 function F.rebuildFilterBars()
 	F.clearConnList(S.filterConns)
-	for _, scroll in ipairs({ UI.BoothFilterScroll, UI.MailFilterScroll, UI.TradeFilterScroll }) do
+	local scrollMeta = {
+		{ scroll = UI.BoothFilterScroll, field = "selectedMutFilter", isMail = false, allowItems = false },
+		{ scroll = UI.MailFilterScroll, field = "selectedMailFilter", isMail = true, allowItems = true },
+		{ scroll = UI.TradeFilterScroll, field = "selectedTradeFilter", isMail = false, allowItems = true },
+	}
+	for _, sm in ipairs(scrollMeta) do
+		local scroll = sm.scroll
 		for _, c in ipairs(scroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
-		for idx, entry in ipairs(Cfg.FILTER_TABS) do
-			if not (scroll == UI.MailFilterScroll and (entry.key == "titanic" or entry.key == "gargantuan")) then
+		local orderIdx = 0
+		for _, entry in ipairs(Cfg.FILTER_TABS) do
+			if not (sm.isMail and (entry.key == "titanic" or entry.key == "gargantuan")) then
+				orderIdx = orderIdx + 1
 				local btn = Instance.new("TextButton")
-				btn.LayoutOrder, btn.Size, btn.BorderSizePixel = idx, UDim2.fromOffset(math.max(44, #entry.label * 6 + 12), 20), 0
+				btn.LayoutOrder, btn.Size, btn.BorderSizePixel = orderIdx, UDim2.fromOffset(math.max(44, #entry.label * 6 + 12), 20), 0
 				btn.Font, btn.Text, btn.TextSize, btn.AutoButtonColor = Enum.Font.GothamBold, entry.label, 10, false
 				btn.Parent = scroll
 				local cr = Instance.new("UICorner"); cr.CornerRadius = UDim.new(0, 5); cr.Parent = btn
-				local isSel = (S.selectedMutFilter == entry.key)
+				local isSel = (S[sm.field] == entry.key)
 				btn.BackgroundColor3 = isSel and entry.color or Color3.fromRGB(24, 32, 48)
 				btn.TextColor3 = isSel and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 190, 215)
 				table.insert(S.filterConns, btn.MouseButton1Click:Connect(function()
-					S.selectedMutFilter = entry.key
+					S[sm.field] = entry.key
 					F.rebuildFilterBars()
 					F.refreshAllPetLists()
 				end))
+				if sm.allowItems and entry.key == "all" and type(Cfg.MAIL_TRADE_ITEM_TABS) == "table" then
+					for _, iTab in ipairs(Cfg.MAIL_TRADE_ITEM_TABS) do
+						orderIdx = orderIdx + 1
+						local ib = Instance.new("TextButton")
+						ib.LayoutOrder, ib.Size, ib.BorderSizePixel = orderIdx, UDim2.fromOffset(math.max(46, #iTab.label * 6 + 12), 20), 0
+						ib.Font, ib.Text, ib.TextSize, ib.AutoButtonColor = Enum.Font.GothamBold, iTab.label, 10, false
+						ib.Parent = scroll
+						local icr = Instance.new("UICorner"); icr.CornerRadius = UDim.new(0, 5); icr.Parent = ib
+						local isISel = (S[sm.field] == iTab.key)
+						ib.BackgroundColor3 = isISel and iTab.color or Color3.fromRGB(24, 32, 48)
+						ib.TextColor3 = isISel and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 190, 215)
+						table.insert(S.filterConns, ib.MouseButton1Click:Connect(function()
+							S[sm.field] = iTab.key
+							F.rebuildFilterBars()
+							F.refreshAllPetLists()
+						end))
+					end
+				end
 			end
 		end
 	end
@@ -2537,75 +3491,157 @@ function F.rebuildFilterBars()
 			end))
 		end
 	end
+	if UI.OpenFilterScroll then
+		for _, c in ipairs(UI.OpenFilterScroll:GetChildren()) do if c:IsA("TextButton") then c:Destroy() end end
+		for idx, entry in ipairs(Cfg.OPEN_FILTER_TABS) do
+			local btn = Instance.new("TextButton")
+			btn.LayoutOrder, btn.Size, btn.BorderSizePixel = idx, UDim2.fromOffset(math.max(46, #entry.label * 6 + 12), 20), 0
+			btn.Font, btn.Text, btn.TextSize, btn.AutoButtonColor = Enum.Font.GothamBold, entry.label, 10, false
+			btn.Parent = UI.OpenFilterScroll
+			local cr = Instance.new("UICorner"); cr.CornerRadius = UDim.new(0, 5); cr.Parent = btn
+			local isSel = (S.selectedOpenFilter == entry.key)
+			btn.BackgroundColor3 = isSel and entry.color or Color3.fromRGB(24, 32, 48)
+			btn.TextColor3 = isSel and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 190, 215)
+			table.insert(S.filterConns, btn.MouseButton1Click:Connect(function()
+				S.selectedOpenFilter = entry.key
+				F.rebuildFilterBars()
+				F.refreshAllPetLists()
+			end))
+		end
+	end
+end
+
+local function extractTradeItemKey(clsName, itemObj, invTbl, uid)
+	local d = (type(itemObj) == "table" and rawget(itemObj, "_data")) or (type(invTbl) == "table" and invTbl[uid]) or nil
+	local id = type(d) == "table" and rawget(d, "id")
+	if (type(id) ~= "string" or id == "") and type(itemObj) == "table" and type(itemObj.GetId) == "function" then
+		local okI, iv = pcall(itemObj.GetId, itemObj)
+		if okI and type(iv) == "string" then id = iv end
+	end
+	if type(id) ~= "string" or id == "" then return nil, 1 end
+	local tn = type(d) == "table" and rawget(d, "tn")
+	local pt = type(d) == "table" and rawget(d, "pt")
+	local sh = type(d) == "table" and rawget(d, "sh")
+	local key = clsName .. "::" .. id .. (tn and (":t" .. tostring(tn)) or "") .. (pt and (":p" .. tostring(pt)) or "") .. (sh and ":sh" or "")
+	local am = type(d) == "table" and tonumber(rawget(d, "_am"))
+	if (not am or am < 1) and type(itemObj) == "table" and type(itemObj.GetAmount) == "function" then
+		local okA, av = pcall(itemObj.GetAmount, itemObj)
+		if okA and type(av) == "number" then am = av end
+	end
+	return key, math.max(1, math.floor(am or 1))
 end
 
 function F.getInTradePetMap()
-	local total, byKey = 0, {}
+	local total, petByKey, itemByKey, uidList = 0, {}, {}, {}
 	if type(S.TradingCmdsMod) ~= "table" or type(S.TradingCmdsMod.GetState) ~= "function" then
-		return 0, byKey
+		return 0, petByKey, itemByKey, uidList
 	end
 	local okS, st = pcall(S.TradingCmdsMod.GetState)
-	if not okS or type(st) ~= "table" then return 0, byKey end
+	if not okS or type(st) ~= "table" then return 0, petByKey, itemByKey, uidList end
 	local myIdx = table.find(st._players or {}, LocalPlayer)
-	local myPets = myIdx and st._items and st._items[myIdx] and st._items[myIdx].Pet
-	if type(myPets) ~= "table" then return 0, byKey end
+	local myBucket = myIdx and st._items and st._items[myIdx]
+	if type(myBucket) ~= "table" then return 0, petByKey, itemByKey, uidList end
 	local save = F.getSave()
-	local inv = save and rawget(save, "Inventory") and rawget(save.Inventory, "Pet")
-	for uid in pairs(myPets) do
-		total = total + 1
-		local item = type(inv) == "table" and inv[uid]
-		if type(item) == "table" then
-			local id = rawget(item, "id")
-			if type(id) == "string" then
-				local key = string.lower(id) .. "::" .. F.getItemMutKey(item)
-				byKey[key] = (byKey[key] or 0) + 1
+	local fullInv = save and rawget(save, "Inventory")
+	local petInv = type(fullInv) == "table" and rawget(fullInv, "Pet")
+
+	for clsName, uidMap in pairs(myBucket) do
+		if clsName ~= "Currency" and type(uidMap) == "table" then
+			if clsName == "Pet" then
+				for uid in pairs(uidMap) do
+					total = total + 1
+					table.insert(uidList, { cls = "Pet", uid = uid })
+					local item = type(petInv) == "table" and petInv[uid]
+					if type(item) == "table" then
+						local id = rawget(item, "id")
+						if type(id) == "string" then
+							local key = string.lower(id) .. "::" .. F.getItemMutKey(item)
+							petByKey[key] = (petByKey[key] or 0) + 1
+						end
+					end
+				end
+			else
+				local catInv = type(fullInv) == "table" and rawget(fullInv, clsName)
+				for uid, itemObj in pairs(uidMap) do
+					local iKey, amt = extractTradeItemKey(clsName, itemObj, catInv, uid)
+					total = total + amt
+					table.insert(uidList, { cls = clsName, uid = uid })
+					if iKey then
+						itemByKey[iKey] = (itemByKey[iKey] or 0) + amt
+					end
+				end
 			end
 		end
 	end
-	return total, byKey
+	return total, petByKey, itemByKey, uidList
 end
 
 function F.populateList(slots, searchBox, mode)
 	local query = string.lower(F.trim(searchBox.Text))
+	local filterVal = S.selectedMutFilter
+	if mode == "mail" then filterVal = S.selectedMailFilter
+	elseif mode == "trade" then filterVal = S.selectedTradeFilter end
+
+	local isItemOnlyFilter = (mode == "mail" or mode == "trade") and (filterVal == "item_Enchant" or filterVal == "item_Potion" or filterVal == "item_all")
 	local matches = {}
-	for _, pet in ipairs(S.ownedPetsList) do
-		local passCat = true
-		if mode == "mail" and (pet.isTitanic or pet.isGargantuan) then passCat = false
-		elseif S.selectedMutFilter == "huge" and not pet.isHuge then passCat = false
-		elseif S.selectedMutFilter == "titanic" and not pet.isTitanic then passCat = false
-		elseif S.selectedMutFilter == "gargantuan" and not pet.isGargantuan then passCat = false end
-		local passSearch = (query == "") or string.find(pet.searchBlob, query, 1, true) ~= nil
-		if passCat and passSearch then
-			local petMap = S.statsByPetAndMut[pet.lowerId]
-			if petMap then
-				if S.selectedMutFilter ~= "all" and S.selectedMutFilter ~= "huge" and S.selectedMutFilter ~= "titanic" and S.selectedMutFilter ~= "gargantuan" then
-					local st = petMap[S.selectedMutFilter]
-					if st and st.total > 0 then table.insert(matches, { pet = pet, mutKey = S.selectedMutFilter }) end
-				else
-					local keys = {}
-					for mk, st in pairs(petMap) do if st.total > 0 then table.insert(keys, mk) end end
-					table.sort(keys, function(a, b) return (Cfg.MUTATION_ORDER[a] or 50) < (Cfg.MUTATION_ORDER[b] or 50) end)
-					for _, mk in ipairs(keys) do table.insert(matches, { pet = pet, mutKey = mk }) end
+
+	if not isItemOnlyFilter then
+		for _, pet in ipairs(S.ownedPetsList) do
+			local passCat = true
+			if mode == "mail" and (pet.isTitanic or pet.isGargantuan) then passCat = false
+			elseif filterVal == "huge" and not pet.isHuge then passCat = false
+			elseif filterVal == "titanic" and not pet.isTitanic then passCat = false
+			elseif filterVal == "gargantuan" and not pet.isGargantuan then passCat = false end
+			local passSearch = (query == "") or string.find(pet.searchBlob, query, 1, true) ~= nil
+			if passCat and passSearch then
+				local petMap = S.statsByPetAndMut[pet.lowerId]
+				if petMap then
+					if filterVal ~= "all" and filterVal ~= "huge" and filterVal ~= "titanic" and filterVal ~= "gargantuan" then
+						local st = petMap[filterVal]
+						if st and st.total > 0 then table.insert(matches, { kind = "pet", pet = pet, mutKey = filterVal }) end
+					else
+						local keys = {}
+						for mk, st in pairs(petMap) do if st.total > 0 then table.insert(keys, mk) end end
+						table.sort(keys, function(a, b) return (Cfg.MUTATION_ORDER[a] or 50) < (Cfg.MUTATION_ORDER[b] or 50) end)
+						for _, mk in ipairs(keys) do table.insert(matches, { kind = "pet", pet = pet, mutKey = mk }) end
+					end
 				end
 			end
+			if #matches >= Cfg.MAX_RESULTS * 2 then break end
 		end
-		if #matches >= Cfg.MAX_RESULTS * 2 then break end
+		table.sort(matches, function(a, b)
+			local sa = S.statsByPetAndMut[a.pet.lowerId] and S.statsByPetAndMut[a.pet.lowerId][a.mutKey]
+			local sb = S.statsByPetAndMut[b.pet.lowerId] and S.statsByPetAndMut[b.pet.lowerId][b.mutKey]
+			local avA, avB = (sa and sa.avail or 0) > 0, (sb and sb.avail or 0) > 0
+			if avA ~= avB then return avA end
+			if a.pet.isGargantuan ~= b.pet.isGargantuan then return a.pet.isGargantuan end
+			if a.pet.isTitanic ~= b.pet.isTitanic then return a.pet.isTitanic end
+			if a.pet.displayName ~= b.pet.displayName then return a.pet.displayName < b.pet.displayName end
+			return (Cfg.MUTATION_ORDER[a.mutKey] or 50) < (Cfg.MUTATION_ORDER[b.mutKey] or 50)
+		end)
 	end
 
-	table.sort(matches, function(a, b)
-		local sa = S.statsByPetAndMut[a.pet.lowerId] and S.statsByPetAndMut[a.pet.lowerId][a.mutKey]
-		local sb = S.statsByPetAndMut[b.pet.lowerId] and S.statsByPetAndMut[b.pet.lowerId][b.mutKey]
-		local avA, avB = (sa and sa.avail or 0) > 0, (sb and sb.avail or 0) > 0
-		if avA ~= avB then return avA end
-		if a.pet.isGargantuan ~= b.pet.isGargantuan then return a.pet.isGargantuan end
-		if a.pet.isTitanic ~= b.pet.isTitanic then return a.pet.isTitanic end
-		if a.pet.displayName ~= b.pet.displayName then return a.pet.displayName < b.pet.displayName end
-		return (Cfg.MUTATION_ORDER[a.mutKey] or 50) < (Cfg.MUTATION_ORDER[b.mutKey] or 50)
-	end)
+	if isItemOnlyFilter or ((mode == "mail" or mode == "trade") and filterVal == "all" and query ~= "") then
+		local itemMatches = {}
+		local targetCat = nil
+		if filterVal == "item_Enchant" then targetCat = "Enchant"
+		elseif filterVal == "item_Potion" then targetCat = "Potion" end
+		for _, item in ipairs(S.ownedItemsList) do
+			local catOk = (targetCat == nil) or (item.cat == targetCat)
+			if catOk and (query == "" or string.find(item.searchBlob, query, 1, true)) then
+				table.insert(itemMatches, { kind = "item", item = item, key = item.key })
+				if #itemMatches >= Cfg.MAX_RESULTS * 2 then break end
+			end
+		end
+		for _, itm in ipairs(itemMatches) do
+			table.insert(matches, itm)
+			if #matches >= Cfg.MAX_RESULTS * 2 then break end
+		end
+	end
 
-	local inTradeTotal, inTradeByKey = 0, {}
+	local inTradeTotal, inTradeByKey, inTradeItemByKey = 0, {}, {}
 	if mode == "trade" then
-		inTradeTotal, inTradeByKey = F.getInTradePetMap()
+		inTradeTotal, inTradeByKey, inTradeItemByKey = F.getInTradePetMap()
 		if UI.ClearTradePetsBtn then
 			UI.ClearTradePetsBtn.Text = inTradeTotal > 0 and string.format("Clear (%d)", inTradeTotal) or "Clear Trade"
 		end
@@ -2617,15 +3653,29 @@ function F.populateList(slots, searchBox, mode)
 				if UI.InTradeEmptyLbl then UI.InTradeEmptyLbl.Visible = true end
 			else
 				if UI.InTradeEmptyLbl then UI.InTradeEmptyLbl.Visible = false end
-				local items = {}
+				local cards = {}
 				for key, cnt in pairs(inTradeByKey) do
 					local lid, mk = string.match(key, "^(.-)::(.+)$")
-					table.insert(items, { lid = lid, mk = mk, cnt = cnt })
+					local rec = lid and S.petByLowerId[lid]
+					local meta = mk and F.getMutationMeta(mk) or Cfg.FILTER_TABS[4]
+					table.insert(cards, {
+						name = rec and rec.displayName or (lid or "Pet"),
+						icon = rec and ((mk == "golden" or mk == "shiny_golden") and rec.goldenThumbnail or rec.thumbnail) or "",
+						short = meta.short, color = meta.color, cnt = cnt
+					})
 				end
-				table.sort(items, function(a, b) return a.cnt > b.cnt end)
-				for idx, it in ipairs(items) do
-					local rec = it.lid and S.petByLowerId[it.lid]
-					local meta = it.mk and F.getMutationMeta(it.mk) or Cfg.FILTER_TABS[4]
+				for ikey, cnt in pairs(inTradeItemByKey or {}) do
+					local irec = S.itemByKey[ikey] or S.knownItemMeta[ikey]
+					local cat = irec and irec.cat or string.match(ikey, "^(.-)::")
+					local catMeta = F.getItemCatMeta(cat)
+					table.insert(cards, {
+						name = irec and irec.displayName or ikey,
+						icon = irec and irec.icon or "",
+						short = catMeta.short, color = catMeta.color, cnt = cnt
+					})
+				end
+				table.sort(cards, function(a, b) return a.cnt > b.cnt end)
+				for idx, it in ipairs(cards) do
 					local card = Instance.new("Frame")
 					card.LayoutOrder = idx
 					card.Size = UDim2.fromOffset(145, 38)
@@ -2633,20 +3683,20 @@ function F.populateList(slots, searchBox, mode)
 					card.BorderSizePixel = 0
 					card.Parent = UI.InTradeScroll
 					local cr = Instance.new("UICorner"); cr.CornerRadius = UDim.new(0, 6); cr.Parent = card
-					local st = Instance.new("UIStroke"); st.Color = meta.color; st.Thickness = 1; st.Parent = card
+					local st = Instance.new("UIStroke"); st.Color = it.color; st.Thickness = 1; st.Parent = card
 
 					local img = Instance.new("ImageLabel")
 					img.Position = UDim2.fromOffset(4, 4); img.Size = UDim2.fromOffset(30, 30)
 					img.BackgroundColor3 = Color3.fromRGB(12, 16, 24); img.BorderSizePixel = 0
 					img.ScaleType = Enum.ScaleType.Fit
-					img.Image = rec and ((it.mk == "golden" or it.mk == "shiny_golden") and rec.goldenThumbnail or rec.thumbnail) or ""
+					img.Image = it.icon or ""
 					img.Parent = card
 					local icr = Instance.new("UICorner"); icr.CornerRadius = UDim.new(0, 5); icr.Parent = img
 
 					local topL = Instance.new("TextLabel")
 					topL.Position = UDim2.fromOffset(38, 3); topL.Size = UDim2.new(1, -42, 0, 15)
 					topL.BackgroundTransparency = 1; topL.Font = Enum.Font.GothamBold
-					topL.Text = rec and rec.displayName or (it.lid or "Pet")
+					topL.Text = it.name
 					topL.TextColor3 = Color3.fromRGB(238, 244, 255); topL.TextSize = 10
 					topL.TextXAlignment = Enum.TextXAlignment.Left; topL.TextTruncate = Enum.TextTruncate.AtEnd
 					topL.Parent = card
@@ -2654,7 +3704,7 @@ function F.populateList(slots, searchBox, mode)
 					local botL = Instance.new("TextLabel")
 					botL.Position = UDim2.fromOffset(38, 18); botL.Size = UDim2.new(1, -42, 0, 16)
 					botL.BackgroundTransparency = 1; botL.Font = Enum.Font.GothamBold
-					botL.Text = string.format("%s  •  x%d", meta.short, it.cnt)
+					botL.Text = string.format("%s  •  x%d", it.short, it.cnt)
 					botL.TextColor3 = Color3.fromRGB(196, 181, 253); botL.TextSize = 10
 					botL.TextXAlignment = Enum.TextXAlignment.Left
 					botL.Parent = card
@@ -2666,71 +3716,114 @@ function F.populateList(slots, searchBox, mode)
 	for i = 1, Cfg.MAX_RESULTS do
 		local slot, entry = slots[i], matches[i]
 		if entry then
-			local pet, mk = entry.pet, entry.mutKey
-			local meta = F.getMutationMeta(mk)
-			local st = S.statsByPetAndMut[pet.lowerId] and S.statsByPetAndMut[pet.lowerId][mk]
-			local avail = st and st.avail or 0
-			local locked = st and st.locked or 0
-			local listed = st and st.listed or 0
-			local total = st and st.total or 0
-			local rap = S.rapByPetAndMut[pet.lowerId] and S.rapByPetAndMut[pet.lowerId][mk] or 0
-			local inTradeN = (mode == "trade") and (inTradeByKey[pet.lowerId .. "::" .. mk] or 0) or 0
-			slot.entryRef, slot.Visible, slot.Button.Visible = entry, true, true
-			slot.Icon.Image = (mk == "golden" or mk == "shiny_golden") and pet.goldenThumbnail or pet.thumbnail
-			slot.MutBadge.Text, slot.MutBadge.BackgroundColor3 = meta.short, meta.color
-
-			local isSel, prefix = false, ""
-			local customPrice = S.customPrices[pet.lowerId .. "::" .. mk]
-			if slot.CustomPriceBox then
-				local showCustom = (mode == "booth")
-				slot.CustomPriceBox.Visible = showCustom
-				slot.NameLabel.Size = showCustom and UDim2.new(1, -270, 1, 0) or UDim2.new(1, -186, 1, 0)
-				if showCustom and not slot.CustomPriceBox:IsFocused() then
-					slot.CustomPriceBox.Text = (customPrice and customPrice > 0) and F.formatCompact(customPrice) or ""
+			if entry.kind == "item" and entry.item then
+				local item = entry.item
+				local meta = F.getItemCatMeta(item.cat)
+				local st = S.statsByItemKey[item.key]
+				local avail = st and st.avail or 0
+				local locked = st and st.locked or 0
+				local inTradeN = (mode == "trade") and ((inTradeItemByKey and inTradeItemByKey[item.key]) or 0) or 0
+				slot.entryRef, slot.Visible, slot.Button.Visible = entry, true, true
+				slot.Icon.Image = item.icon or ""
+				slot.MutBadge.Text, slot.MutBadge.BackgroundColor3 = meta.short, meta.color
+				if slot.CustomPriceBox then
+					slot.CustomPriceBox.Visible = false
+					slot.NameLabel.Size = UDim2.new(1, -186, 1, 0)
 				end
-			end
-			local countStr, countColor
-			if mode == "trade" and inTradeN > 0 then
-				countColor = Color3.fromRGB(167, 139, 250)
-				countStr = string.format("Left %d • Added: %d", math.max(0, avail - inTradeN), inTradeN)
-			elseif avail > 0 then
-				countColor = Color3.fromRGB(110, 231, 183)
-				if mode == "booth" then
-					if customPrice and customPrice > 0 then
-						countColor = Color3.fromRGB(244, 114, 182)
-						countStr = string.format("x%s (%s*)", F.formatNumber(avail), F.formatCompact(customPrice))
-					else
-						countStr = string.format("x%s (%s)", F.formatNumber(avail), rap > 0 and F.formatCompact(F.calcBoothPrice(rap)) or "?")
-					end
-				else
+				local countStr, countColor
+				if mode == "trade" and inTradeN > 0 then
+					countColor = Color3.fromRGB(167, 139, 250)
+					countStr = string.format("Left %d • Added: %d", math.max(0, avail - inTradeN), inTradeN)
+				elseif avail > 0 then
+					countColor = Color3.fromRGB(110, 231, 183)
 					countStr = "x" .. F.formatNumber(avail)
+				elseif locked > 0 then
+					countColor = Color3.fromRGB(245, 158, 11)
+					countStr = string.format("LOCKED (x%s)", F.formatNumber(locked))
+				else
+					countColor = Color3.fromRGB(148, 163, 184)
+					countStr = "x0"
 				end
-			elseif listed > 0 then
-				countColor = Color3.fromRGB(56, 189, 248)
-				countStr = string.format("LISTED (x%s)", F.formatNumber(listed))
-			elseif locked > 0 then
-				countColor = Color3.fromRGB(245, 158, 11)
-				countStr = string.format("LOCKED (x%s)", F.formatNumber(locked))
+				local isSel = false
+				if mode == "mail" then
+					isSel = S.mailSelected and S.mailSelected.kind == "item" and S.mailSelected.key == item.key
+				elseif mode == "trade" then
+					isSel = S.tradeSelected and S.tradeSelected.kind == "item" and S.tradeSelected.key == item.key
+				end
+				slot.CountLabel.Text = countStr
+				slot.CountLabel.TextColor3 = countColor
+				slot.NameLabel.Text = item.displayName
+				slot.Button.BackgroundColor3 = isSel and Color3.fromRGB(22, 54, 46) or Color3.fromRGB(20, 27, 41)
+				local baseSt = isSel and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(36, 48, 68)
+				slot.baseStrokeColor = baseSt
+				slot.Stroke.Color = baseSt
 			else
-				countColor = Color3.fromRGB(148, 163, 184)
-				countStr = string.format("EQUIPPED (x%s)", F.formatNumber(total))
-			end
+				local pet, mk = entry.pet, entry.mutKey
+				local meta = F.getMutationMeta(mk)
+				local st = S.statsByPetAndMut[pet.lowerId] and S.statsByPetAndMut[pet.lowerId][mk]
+				local avail = st and st.avail or 0
+				local locked = st and st.locked or 0
+				local listed = st and st.listed or 0
+				local total = st and st.total or 0
+				local rap = S.rapByPetAndMut[pet.lowerId] and S.rapByPetAndMut[pet.lowerId][mk] or 0
+				local inTradeN = (mode == "trade") and (inTradeByKey[pet.lowerId .. "::" .. mk] or 0) or 0
+				slot.entryRef, slot.Visible, slot.Button.Visible = entry, true, true
+				slot.Icon.Image = (mk == "golden" or mk == "shiny_golden") and pet.goldenThumbnail or pet.thumbnail
+				slot.MutBadge.Text, slot.MutBadge.BackgroundColor3 = meta.short, meta.color
 
-			if mode == "booth" then
-				local idx = S.boothKeyMap[pet.lowerId .. "::" .. mk]
-				if idx then isSel = true; prefix = "#" .. idx .. " " end
-			elseif mode == "mail" then
-				isSel = S.mailSelected and S.mailSelected.pet.lowerId == pet.lowerId and S.mailSelected.mutKey == mk
-			else
-				isSel = S.tradeSelected and S.tradeSelected.pet.lowerId == pet.lowerId and S.tradeSelected.mutKey == mk
+				local isSel, prefix = false, ""
+				local customPrice = S.customPrices[pet.lowerId .. "::" .. mk]
+				if slot.CustomPriceBox then
+					local showCustom = (mode == "booth")
+					slot.CustomPriceBox.Visible = showCustom
+					slot.NameLabel.Size = showCustom and UDim2.new(1, -270, 1, 0) or UDim2.new(1, -186, 1, 0)
+					if showCustom and not slot.CustomPriceBox:IsFocused() then
+						slot.CustomPriceBox.Text = (customPrice and customPrice > 0) and F.formatCompact(customPrice) or ""
+					end
+				end
+				local countStr, countColor
+				if mode == "trade" and inTradeN > 0 then
+					countColor = Color3.fromRGB(167, 139, 250)
+					countStr = string.format("Left %d • Added: %d", math.max(0, avail - inTradeN), inTradeN)
+				elseif avail > 0 then
+					countColor = Color3.fromRGB(110, 231, 183)
+					if mode == "booth" then
+						if customPrice and customPrice > 0 then
+							countColor = Color3.fromRGB(244, 114, 182)
+							countStr = string.format("x%s (%s*)", F.formatNumber(avail), F.formatCompact(customPrice))
+						else
+							countStr = string.format("x%s (%s)", F.formatNumber(avail), rap > 0 and F.formatCompact(F.calcBoothPrice(rap)) or "?")
+						end
+					else
+						countStr = "x" .. F.formatNumber(avail)
+					end
+				elseif listed > 0 then
+					countColor = Color3.fromRGB(56, 189, 248)
+					countStr = string.format("LISTED (x%s)", F.formatNumber(listed))
+				elseif locked > 0 then
+					countColor = Color3.fromRGB(245, 158, 11)
+					countStr = string.format("LOCKED (x%s)", F.formatNumber(locked))
+				else
+					countColor = Color3.fromRGB(148, 163, 184)
+					countStr = string.format("EQUIPPED (x%s)", F.formatNumber(total))
+				end
+
+				if mode == "booth" then
+					local idx = S.boothKeyMap[pet.lowerId .. "::" .. mk]
+					if idx then isSel = true; prefix = "#" .. idx .. " " end
+				elseif mode == "mail" then
+					isSel = S.mailSelected and S.mailSelected.kind ~= "item" and S.mailSelected.pet and S.mailSelected.pet.lowerId == pet.lowerId and S.mailSelected.mutKey == mk
+				else
+					isSel = S.tradeSelected and S.tradeSelected.kind ~= "item" and S.tradeSelected.pet and S.tradeSelected.pet.lowerId == pet.lowerId and S.tradeSelected.mutKey == mk
+				end
+				slot.CountLabel.Text = countStr
+				slot.CountLabel.TextColor3 = countColor
+				slot.NameLabel.Text = prefix .. pet.displayName
+				slot.Button.BackgroundColor3 = isSel and Color3.fromRGB(22, 54, 46) or Color3.fromRGB(20, 27, 41)
+				local baseSt = isSel and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(36, 48, 68)
+				slot.baseStrokeColor = baseSt
+				slot.Stroke.Color = baseSt
 			end
-			slot.CountLabel.Text = countStr
-			slot.CountLabel.TextColor3 = countColor
-			slot.NameLabel.Text = prefix .. pet.displayName
-			slot.Button.BackgroundColor3 = isSel and Color3.fromRGB(22, 54, 46) or Color3.fromRGB(20, 27, 41)
-			local baseSt = isSel and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(36, 48, 68)
-			slot.baseStrokeColor = baseSt
-			slot.Stroke.Color = baseSt
 		else
 			slot.entryRef, slot.Visible, slot.Button.Visible = nil, false, false
 		end
@@ -2809,7 +3902,8 @@ function F.refreshAllPetLists()
 	if S.activeTab == "booth" then F.populateList(S.boothSlots, UI.BoothSearch, "booth")
 	elseif S.activeTab == "itembooth" then F.populateItemList()
 	elseif S.activeTab == "mail" then F.populateList(S.mailSlots, UI.MailSearch, "mail")
-	elseif S.activeTab == "trade" then F.populateList(S.tradeSlots, UI.TradeSearch, "trade") end
+	elseif S.activeTab == "trade" then F.populateList(S.tradeSlots, UI.TradeSearch, "trade")
+	elseif S.activeTab == "open" then F.populateOpenList() end
 	F.refreshSidePanel()
 end
 
@@ -2819,6 +3913,7 @@ function F.runScan()
 	if F.isInTradingPlaza() then F.syncBoothStateFromServer() end
 	local ok, total = F.refreshInventory(true)
 	local okIt, totalItems = F.refreshItems(true)
+	local okOp, totalOpen = F.refreshOpenables()
 	F.applyRestoredSelection()
 	F.updateBoothHeader()
 	F.refreshAllPetLists()
@@ -2828,8 +3923,11 @@ function F.runScan()
 	if not S.isItemBoothRunning and UI.ItemBoothStartBtn then
 		UI.ItemBoothStartBtn.Text = string.format("START AUTO ITEM BOOTH (%d SELECTED)", #S.itemSelected)
 	end
+	if not S.isOpenRunning and UI.OpenStartBtn then
+		UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected)
+	end
 	S.isScanning = false
-	if ok then F.setStatus(string.format("Scan OK | %d Pets • %d Items | Booth %d/%d", total, okIt and totalItems or 0, S.myListingCount, F.getMaxBoothSlots()), Color3.fromRGB(110, 231, 183))
+	if ok then F.setStatus(string.format("Scan OK | %d Pets • %d Items • %d Gift/Egg | Booth %d/%d", total, okIt and totalItems or 0, okOp and totalOpen or 0, S.myListingCount, F.getMaxBoothSlots()), Color3.fromRGB(110, 231, 183))
 	else F.setStatus("Could not read Save Inventory!", Color3.fromRGB(248, 113, 113)) end
 end
 
@@ -3282,10 +4380,10 @@ function F.startItemBooth()
 	end)
 end
 
--- Auto Trade: Add N pets into active Trade
+-- Auto Trade: Add N pets or stackable Items (Enchant, Potion, etc.) into active Trade
 function F.addPetsToTrade()
 	if S.isTradeBusy then return end
-	if not S.tradeSelected then F.setStatus("Select a pet in Auto Trade tab first!", Color3.fromRGB(251, 191, 36)) return end
+	if not S.tradeSelected then F.setStatus("Select a Pet or Enchant / Potion in Auto Trade tab first!", Color3.fromRGB(251, 191, 36)) return end
 	if type(S.TradingCmdsMod) ~= "table" or type(S.TradingCmdsMod.GetState) ~= "function" then
 		F.setStatus("Could not load TradingCmds!", Color3.fromRGB(248, 113, 113)) return
 	end
@@ -3297,6 +4395,71 @@ function F.addPetsToTrade()
 	qty = math.floor(qty)
 
 	local myIdx = table.find(st._players or {}, LocalPlayer)
+	if S.tradeSelected.kind == "item" and S.tradeSelected.item then
+		local rec = S.tradeSelected.item
+		local save = F.getSave()
+		local catTbl = save and rawget(save, "Inventory") and rawget(save.Inventory, rec.cat)
+		if type(catTbl) ~= "table" then F.setStatus("No matching item in inventory!", Color3.fromRGB(251, 191, 36)) return end
+
+		local curBucket = (myIdx and st._items and st._items[myIdx] and type(st._items[myIdx][rec.cat]) == "table") and st._items[myIdx][rec.cat] or {}
+		local stacks = {}
+		for uid, data in pairs(catTbl) do
+			if type(uid) == "string" and type(data) == "table" and not (rawget(data, "_lk") == true or rawget(data, "lk") == true) then
+				local id = rawget(data, "id")
+				if id == rec.id then
+					local tn = rawget(data, "tn")
+					local pt = rawget(data, "pt")
+					local sh = rawget(data, "sh")
+					local k = rec.cat .. "::" .. id .. (tn and (":t" .. tostring(tn)) or "") .. (pt and (":p" .. tostring(pt)) or "") .. (sh and ":sh" or "")
+					if k == rec.key then
+						local totalAm = math.max(1, math.floor(tonumber(rawget(data, "_am")) or 1))
+						local curObj = curBucket[uid]
+						local curIn = 0
+						if curObj then
+							local _, aIn = extractTradeItemKey(rec.cat, curObj, catTbl, uid)
+							curIn = aIn
+						end
+						local rem = totalAm - curIn
+						if rem > 0 then
+							table.insert(stacks, { uid = uid, curIn = curIn, rem = rem })
+						end
+					end
+				end
+			end
+		end
+		if #stacks == 0 then
+			F.setStatus("No more available " .. rec.displayName .. " to add!", Color3.fromRGB(251, 191, 36))
+			return
+		end
+
+		S.isTradeBusy = true
+		UI.TradeAddBtn.Text = "ADDING ITEMS..."
+		F.trackThread(task.spawn(function()
+			local added, left = 0, qty
+			for _, sk in ipairs(stacks) do
+				if left <= 0 or S.isDestroyed or not S.TradingCmdsMod.GetState() then break end
+				local take = math.min(left, sk.rem)
+				local targetAmt = sk.curIn + take
+				local okAdd, errAdd = pcall(S.TradingCmdsMod.SetItem, rec.cat, sk.uid, targetAmt)
+				if okAdd and errAdd ~= false then
+					added = added + take
+					left = left - take
+					F.setStatus(string.format("Added %d/%d %s to Trade...", added, qty, rec.displayName), Color3.fromRGB(167, 139, 250))
+				else
+					task.wait(0.25)
+				end
+				task.wait(0.08)
+			end
+			S.isTradeBusy = false
+			if not S.isDestroyed then
+				UI.TradeAddBtn.Text = "+ ADD TO TRADE"
+				F.refreshAllPetLists()
+				F.setStatus(string.format("Done: Added x%d %s to Trade!", added, rec.displayName), added > 0 and Color3.fromRGB(110, 231, 183) or Color3.fromRGB(251, 191, 36))
+			end
+		end))
+		return
+	end
+
 	local alreadySet = {}
 	if myIdx and st._items and st._items[myIdx] and type(st._items[myIdx].Pet) == "table" then
 		for uid in pairs(st._items[myIdx].Pet) do alreadySet[uid] = true end
@@ -3335,10 +4498,10 @@ function F.addPetsToTrade()
 	end))
 end
 
--- Auto Trade: Subtract/Remove N of selected pet from active Trade
+-- Auto Trade: Subtract/Remove N of selected Pet or Item from active Trade
 function F.removePetsFromTrade()
 	if S.isTradeBusy then return end
-	if not S.tradeSelected then F.setStatus("Select a pet in Auto Trade tab first!", Color3.fromRGB(251, 191, 36)) return end
+	if not S.tradeSelected then F.setStatus("Select a Pet or Enchant / Potion in Auto Trade tab first!", Color3.fromRGB(251, 191, 36)) return end
 	if type(S.TradingCmdsMod) ~= "table" or type(S.TradingCmdsMod.GetState) ~= "function" then
 		F.setStatus("Could not load TradingCmds!", Color3.fromRGB(248, 113, 113)) return
 	end
@@ -3350,6 +4513,47 @@ function F.removePetsFromTrade()
 	qty = math.floor(qty)
 
 	local myIdx = table.find(st._players or {}, LocalPlayer)
+	if S.tradeSelected.kind == "item" and S.tradeSelected.item then
+		local rec = S.tradeSelected.item
+		local myCatTbl = myIdx and st._items and st._items[myIdx] and st._items[myIdx][rec.cat]
+		if type(myCatTbl) ~= "table" then F.setStatus("No " .. rec.displayName .. " in Trade!", Color3.fromRGB(251, 191, 36)) return end
+		local save = F.getSave()
+		local invCat = save and rawget(save, "Inventory") and rawget(save.Inventory, rec.cat)
+		local stacks = {}
+		for uid, itemObj in pairs(myCatTbl) do
+			local iKey, curIn = extractTradeItemKey(rec.cat, itemObj, invCat, uid)
+			if iKey == rec.key and curIn > 0 then
+				table.insert(stacks, { uid = uid, curIn = curIn })
+			end
+		end
+		if #stacks == 0 then F.setStatus("No " .. rec.displayName .. " in Trade to remove!", Color3.fromRGB(251, 191, 36)) return end
+		S.isTradeBusy = true
+		UI.TradeSubBtn.Text = "REMOVING..."
+		F.trackThread(task.spawn(function()
+			local removed, left = 0, qty
+			for _, sk in ipairs(stacks) do
+				if left <= 0 or S.isDestroyed or not S.TradingCmdsMod.GetState() then break end
+				local take = math.min(left, sk.curIn)
+				local newAmt = math.max(0, sk.curIn - take)
+				local okRm, errRm = pcall(S.TradingCmdsMod.SetItem, rec.cat, sk.uid, newAmt)
+				if okRm and errRm ~= false then
+					removed = removed + take
+					left = left - take
+				else
+					task.wait(0.25)
+				end
+				task.wait(0.08)
+			end
+			S.isTradeBusy = false
+			if not S.isDestroyed then
+				UI.TradeSubBtn.Text = "- REMOVE"
+				F.refreshAllPetLists()
+				F.setStatus(string.format("Removed x%d %s from Trade!", removed, rec.displayName), Color3.fromRGB(110, 231, 183))
+			end
+		end))
+		return
+	end
+
 	local myPets = myIdx and st._items and st._items[myIdx] and st._items[myIdx].Pet
 	if type(myPets) ~= "table" then F.setStatus("No pets in Trade!", Color3.fromRGB(251, 191, 36)) return end
 
@@ -3461,7 +4665,30 @@ function F.startSendGemsMailbox()
 	end)
 end
 
--- Auto Mailbox (compact multi/single with auto-retry)
+-- Auto Mailbox (compact multi/single with auto-retry for Pets & Items/Enchant/Potion)
+local function findNextMailItemStack(itemRec, usedAmtByUid)
+	local save = F.getSave()
+	local catTbl = save and rawget(save, "Inventory") and rawget(save.Inventory, itemRec.cat)
+	if type(catTbl) ~= "table" then return nil, 0 end
+	for uid, data in pairs(catTbl) do
+		if type(uid) == "string" and type(data) == "table" and not (rawget(data, "_lk") == true or rawget(data, "lk") == true) then
+			local id = rawget(data, "id")
+			if id == itemRec.id then
+				local tn = rawget(data, "tn")
+				local pt = rawget(data, "pt")
+				local sh = rawget(data, "sh")
+				local k = itemRec.cat .. "::" .. id .. (tn and (":t" .. tostring(tn)) or "") .. (pt and (":p" .. tostring(pt)) or "") .. (sh and ":sh" or "")
+				if k == itemRec.key then
+					local am = math.max(1, math.floor(tonumber(rawget(data, "_am")) or 1))
+					local rem = am - (usedAmtByUid[uid] or 0)
+					if rem > 0 then return uid, rem end
+				end
+			end
+		end
+	end
+	return nil, 0
+end
+
 function F.startMailbox()
 	if S.isMailRunning then
 		S.mailCancel = true
@@ -3472,7 +4699,7 @@ function F.startMailbox()
 		F.setStatus("Auto Mailbox stopped.", Color3.fromRGB(251, 191, 36))
 		return
 	end
-	if not S.mailSelected then F.setStatus("Select a pet in Auto Mailbox tab first!", Color3.fromRGB(251, 191, 36)) return end
+	if not S.mailSelected then F.setStatus("Select a Pet or Enchant / Potion in Auto Mailbox tab first!", Color3.fromRGB(251, 191, 36)) return end
 	local recips = {}
 	for line in string.gmatch(UI.MailRecipBox.Text or "", "[^\r\n,]+") do
 		local t = F.trim(line)
@@ -3488,10 +4715,13 @@ function F.startMailbox()
 	S.isMailRunning, S.mailCancel = true, false
 	UI.MailStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(185, 28, 28)), ColorSequenceKeypoint.new(1, Color3.fromRGB(225, 29, 72)) })
 	UI.MailStartBtn.Text = "STOP MAILBOX"
-	local targetPet, targetMut = S.mailSelected.pet, S.mailSelected.mutKey
+	local isItemMode = (S.mailSelected.kind == "item" and S.mailSelected.item ~= nil)
+	local targetItem = isItemMode and S.mailSelected.item or nil
+	local targetPet = (not isItemMode) and S.mailSelected.pet or nil
+	local targetMut = (not isItemMode) and S.mailSelected.mutKey or nil
 
 	S.mailThread = task.spawn(function()
-		local pending, sent, usedUids = {}, 0, {}
+		local pending, sent, usedUids, usedAmtByUid = {}, 0, {}, {}
 		local totalAcc, giftedAcc = #recips, 0
 		for _, u in ipairs(recips) do table.insert(pending, { user = u, rem = qtyPerUser }) end
 		UI.MailStartBtn.Text = string.format("STOP MAILBOX (0/%d)", totalAcc)
@@ -3502,15 +4732,31 @@ function F.startMailbox()
 				if S.mailCancel or S.isDestroyed then break end
 				local user, left = taskItem.user, taskItem.rem
 				while left > 0 and not S.mailCancel and not S.isDestroyed do
-					local uid = F.findNextCandidateUid(targetPet.lowerId, targetMut, usedUids)
-					if not uid then F.setStatus("Out of pets to send via Mailbox!", Color3.fromRGB(251, 191, 36)); break end
-					local okS, errS = F.invokeNet("Mailbox: Send", user, Cfg.MAIL_MESSAGE, "Pet", uid, 1)
-					if okS then
-						usedUids[uid] = true; sent = sent + 1; left = left - 1
-						F.setStatus(string.format("Gifting %d/%d (%s: %d/%d)", giftedAcc, totalAcc, user, qtyPerUser - left, qtyPerUser), Color3.fromRGB(110, 231, 183))
+					if isItemMode then
+						local uid, availStack = findNextMailItemStack(targetItem, usedAmtByUid)
+						if not uid then F.setStatus("Out of " .. targetItem.displayName .. " to send via Mailbox!", Color3.fromRGB(251, 191, 36)); break end
+						local sendQty = math.min(left, availStack)
+						local okS, errS = F.invokeNet("Mailbox: Send", user, Cfg.MAIL_MESSAGE, targetItem.cat, uid, sendQty)
+						if okS then
+							usedAmtByUid[uid] = (usedAmtByUid[uid] or 0) + sendQty
+							sent = sent + sendQty
+							left = left - sendQty
+							F.setStatus(string.format("Gifting %s (%s: %d/%d)", targetItem.displayName, user, qtyPerUser - left, qtyPerUser), Color3.fromRGB(110, 231, 183))
+						else
+							F.setStatus(string.format("Send error %s (%s) - will retry", user, tostring(errS)), Color3.fromRGB(251, 191, 36))
+							break
+						end
 					else
-						F.setStatus(string.format("Send error %s (%s) - will retry", user, tostring(errS)), Color3.fromRGB(251, 191, 36))
-						break
+						local uid = F.findNextCandidateUid(targetPet.lowerId, targetMut, usedUids)
+						if not uid then F.setStatus("Out of pets to send via Mailbox!", Color3.fromRGB(251, 191, 36)); break end
+						local okS, errS = F.invokeNet("Mailbox: Send", user, Cfg.MAIL_MESSAGE, "Pet", uid, 1)
+						if okS then
+							usedUids[uid] = true; sent = sent + 1; left = left - 1
+							F.setStatus(string.format("Gifting %d/%d (%s: %d/%d)", giftedAcc, totalAcc, user, qtyPerUser - left, qtyPerUser), Color3.fromRGB(110, 231, 183))
+						else
+							F.setStatus(string.format("Send error %s (%s) - will retry", user, tostring(errS)), Color3.fromRGB(251, 191, 36))
+							break
+						end
 					end
 					task.wait(0.22)
 				end
@@ -3540,7 +4786,7 @@ function F.startMailbox()
 		if not S.isDestroyed then
 			UI.MailStartGrad.Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, Color3.fromRGB(2, 132, 199)), ColorSequenceKeypoint.new(1, Color3.fromRGB(16, 185, 129)) })
 			UI.MailStartBtn.Text = "START AUTO SEND MAILBOX"
-			F.refreshInventory(); F.refreshAllPetLists()
+			F.refreshInventory(); F.refreshItems(false); F.refreshAllPetLists()
 			F.setStatus(string.format("Mailbox done: Gifted %d/%d Acc | Failed: %d", giftedAcc, totalAcc, #pending), Color3.fromRGB(110, 231, 183))
 		end
 	end)
@@ -3657,10 +4903,11 @@ do
 
 	local function cleanup()
 		if S.isDestroyed then return end
-		S.isDestroyed, S.boothCancel, S.itemBoothCancel, S.mailCancel, S.isBoothRunning, S.isItemBoothRunning, S.isMailRunning = true, true, true, true, false, false, false
+		S.isDestroyed, S.boothCancel, S.itemBoothCancel, S.mailCancel, S.openCancel, S.isBoothRunning, S.isItemBoothRunning, S.isMailRunning, S.isOpenRunning = true, true, true, true, true, false, false, false, false
 		if S.boothThread and coroutine.status(S.boothThread) ~= "dead" then pcall(task.cancel, S.boothThread) end
 		if S.itemBoothThread and coroutine.status(S.itemBoothThread) ~= "dead" then pcall(task.cancel, S.itemBoothThread) end
 		if S.mailThread and coroutine.status(S.mailThread) ~= "dead" then pcall(task.cancel, S.mailThread) end
+		if S.openThread and coroutine.status(S.openThread) ~= "dead" then pcall(task.cancel, S.openThread) end
 		for i = #S.activeThreads, 1, -1 do if S.activeThreads[i] and coroutine.status(S.activeThreads[i]) ~= "dead" then pcall(task.cancel, S.activeThreads[i]) end end
 		F.clearConnList(S.filterConns); F.clearConnList(S.connections)
 		if UI.ScreenGui and UI.ScreenGui.Parent then UI.ScreenGui:Destroy() end
@@ -3673,10 +4920,10 @@ do
 	for _, b in ipairs({ UI.BoothEqBtn, UI.MailEqBtn, UI.TradeEqBtn }) do
 		F.trackConn(b.MouseButton1Click:Connect(function() S.skipEquipped = not S.skipEquipped; F.syncSettingsUI(); F.saveConfig(false); F.runScan() end))
 	end
-	for _, sb in ipairs({ UI.BoothSearch, UI.ItemSearch, UI.MailSearch, UI.TradeSearch }) do
+	for _, sb in ipairs({ UI.BoothSearch, UI.ItemSearch, UI.MailSearch, UI.TradeSearch, UI.OpenSearch }) do
 		if sb then F.trackConn(sb:GetPropertyChangedSignal("Text"):Connect(F.refreshAllPetLists)) end
 	end
-	for _, btn in ipairs({ UI.BoothScanBtn, UI.ItemScanBtn, UI.MailScanBtn, UI.TradeScanBtn }) do
+	for _, btn in ipairs({ UI.BoothScanBtn, UI.ItemScanBtn, UI.MailScanBtn, UI.TradeScanBtn, UI.OpenScanBtn }) do
 		if btn then F.trackConn(btn.MouseButton1Click:Connect(function() F.trackThread(task.spawn(F.runScan)) end)) end
 	end
 	F.trackConn(UI.PctBox:GetPropertyChangedSignal("Text"):Connect(function() F.refreshAllPetLists(); F.saveConfig(false) end))
@@ -3784,24 +5031,20 @@ do
 		if type(S.TradingCmdsMod) ~= "table" or type(S.TradingCmdsMod.GetState) ~= "function" then return end
 		local st = S.TradingCmdsMod.GetState()
 		if type(st) ~= "table" then F.setStatus("You are not currently in a Trade!", Color3.fromRGB(251, 191, 36)) return end
-		local myIdx = table.find(st._players or {}, LocalPlayer)
-		local myPets = myIdx and st._items and st._items[myIdx] and st._items[myIdx].Pet
-		if type(myPets) ~= "table" then F.setStatus("No pets in Trade to remove.", Color3.fromRGB(251, 191, 36)) return end
-		local uids = {}
-		for uid in pairs(myPets) do table.insert(uids, uid) end
-		if #uids == 0 then F.setStatus("No pets in Trade to remove.", Color3.fromRGB(251, 191, 36)) return end
+		local _, _, _, uidList = F.getInTradePetMap()
+		if type(uidList) ~= "table" or #uidList == 0 then F.setStatus("No Pet/Item in Trade to remove.", Color3.fromRGB(251, 191, 36)) return end
 		S.isTradeBusy = true
 		F.trackThread(task.spawn(function()
 			local rm = 0
-			for _, uid in ipairs(uids) do
+			for _, entry in ipairs(uidList) do
 				if not S.TradingCmdsMod.GetState() or S.isDestroyed then break end
-				local ok = pcall(S.TradingCmdsMod.SetItem, "Pet", uid, 0)
+				local ok = pcall(S.TradingCmdsMod.SetItem, entry.cls, entry.uid, 0)
 				if ok then rm = rm + 1 end
 				task.wait(0.06)
 			end
 			S.isTradeBusy = false
 			F.refreshAllPetLists()
-			F.setStatus("Removed " .. rm .. " pets from Trade!", Color3.fromRGB(110, 231, 183))
+			F.setStatus("Removed " .. rm .. " entries from Trade!", Color3.fromRGB(110, 231, 183))
 		end))
 	end))
 	F.trackConn(UI.AutoHopBtn.MouseButton1Click:Connect(function() S.autoHopEnabled = not S.autoHopEnabled; F.syncSettingsUI(); F.saveConfig(false) end))
@@ -3830,6 +5073,75 @@ do
 			F.setStatus("Auto Claim Mailbox: OFF", Color3.fromRGB(251, 191, 36))
 		end
 	end))
+	if UI.AutoUnlockCastleBtn then
+		F.trackConn(UI.AutoUnlockCastleBtn.MouseButton1Click:Connect(function()
+			S.autoUnlockCastle = not S.autoUnlockCastle; F.syncSettingsUI(); F.saveConfig(true)
+			if S.autoUnlockCastle then
+				F.setStatus("Auto Fly Unlock Castle -> Plaza: ON", Color3.fromRGB(110, 231, 183))
+				if not F.isInTradingPlaza() then F.trackThread(task.spawn(F.runAutoUnlockCastle, true)) end
+			else
+				F.setStatus("Auto Fly Unlock Castle -> Plaza: OFF", Color3.fromRGB(251, 191, 36))
+			end
+		end))
+	end
+	if UI.UnlockCastleNowBtn then
+		F.trackConn(UI.UnlockCastleNowBtn.MouseButton1Click:Connect(function()
+			F.trackThread(task.spawn(F.runAutoUnlockCastle, true))
+		end))
+	end
+	if UI.AutoClaimFreeGiftBtn then
+		F.trackConn(UI.AutoClaimFreeGiftBtn.MouseButton1Click:Connect(function()
+			S.autoClaimFreeGift = not S.autoClaimFreeGift; F.syncSettingsUI(); F.saveConfig(true)
+			if S.autoClaimFreeGift then
+				F.setStatus("Auto Claim Free Gifts: ON", Color3.fromRGB(110, 231, 183))
+				F.trackThread(task.spawn(F.claimFreeGiftsAuto))
+			else
+				F.setStatus("Auto Claim Free Gifts: OFF", Color3.fromRGB(251, 191, 36))
+			end
+		end))
+	end
+	if UI.AutoBuyVoucherBtn then
+		F.trackConn(UI.AutoBuyVoucherBtn.MouseButton1Click:Connect(function()
+			S.autoBuyVoucher = not S.autoBuyVoucher; F.syncSettingsUI(); F.saveConfig(true)
+			if S.autoBuyVoucher then
+				F.setStatus("Auto Buy Booth Vouchers (50): ON", Color3.fromRGB(110, 231, 183))
+				if F.isInTradingPlaza() then F.trackThread(task.spawn(F.autoBuyAndUseBoothVouchers)) end
+			else
+				F.setStatus("Auto Buy Booth Vouchers (50): OFF", Color3.fromRGB(251, 191, 36))
+			end
+		end))
+	end
+	if UI.OpenSelectAllBtn then
+		F.trackConn(UI.OpenSelectAllBtn.MouseButton1Click:Connect(function()
+			S.openSelected, S.openKeyMap = {}, {}
+			for _, it in ipairs(S.ownedOpenablesList) do
+				local st = S.statsByOpenKey[it.key]
+				if st and (st.avail or 0) > 0 then
+					local entry = { key = it.key, item = it }
+					table.insert(S.openSelected, entry)
+					S.openKeyMap[it.key] = #S.openSelected
+				end
+			end
+			F.refreshAllPetLists()
+			if not S.isOpenRunning and UI.OpenStartBtn then
+				UI.OpenStartBtn.Text = string.format("OPEN ALL SELECTED (%d TYPES)", #S.openSelected)
+			end
+			F.setStatus(string.format("Selected all %d available Gift / Egg types!", #S.openSelected), Color3.fromRGB(244, 114, 182))
+		end))
+	end
+	if UI.OpenClearSelBtn then
+		F.trackConn(UI.OpenClearSelBtn.MouseButton1Click:Connect(function()
+			S.openSelected, S.openKeyMap = {}, {}
+			F.refreshAllPetLists()
+			if not S.isOpenRunning and UI.OpenStartBtn then
+				UI.OpenStartBtn.Text = "OPEN ALL SELECTED (0 TYPES)"
+			end
+			F.setStatus("Cleared Auto Open selection.", Color3.fromRGB(251, 191, 36))
+		end))
+	end
+	if UI.OpenStartBtn then
+		F.trackConn(UI.OpenStartBtn.MouseButton1Click:Connect(function() F.startAutoOpen() end))
+	end
 	F.trackConn(UI.HopMinBox:GetPropertyChangedSignal("Text"):Connect(function() S.hopMinutes = F.getSanitizedHopMinutes(); F.saveConfig(false) end))
 	F.trackConn(UI.HopNowBtn.MouseButton1Click:Connect(function() F.trackThread(task.spawn(F.serverHop)) end))
 	F.trackConn(UI.SaveNowBtn.MouseButton1Click:Connect(function() F.setStatus(F.saveConfig(true) and ("Saved: " .. Cfg.CONFIG_FILE) or "writefile error!", Color3.fromRGB(110, 231, 183)) end))
@@ -3927,6 +5239,15 @@ F.trackThread(task.spawn(function()
 	if S.autoClaimMail then
 		F.trackThread(task.spawn(F.claimMailboxFast, "startup"))
 	end
+	if S.autoClaimFreeGift then
+		F.trackThread(task.spawn(F.claimFreeGiftsAuto))
+	end
+	if S.autoBuyVoucher and F.isInTradingPlaza() then
+		F.trackThread(task.spawn(F.autoBuyAndUseBoothVouchers))
+	end
+	if S.autoUnlockCastle and F.shouldAutoUnlockNewAcc(F.getSave()) then
+		F.trackThread(task.spawn(F.runAutoUnlockCastle, true))
+	end
 
 	-- Background live sync + 4s lightweight Mailbox safety-net (event-driven Inbox Updated handles instant 0ms claim)
 	F.trackThread(task.spawn(function()
@@ -3943,21 +5264,31 @@ F.trackThread(task.spawn(function()
 			end
 			if invTick >= 8.0 then
 				invTick = 0
-				if not S.isScanning and not S.isInitializing and not S.isTradeBusy and not S.isBoothRunning and not S.isItemBoothRunning and not S.isMailRunning then
+				if not S.isScanning and not S.isInitializing and not S.isTradeBusy and not S.isBoothRunning and not S.isItemBoothRunning and not S.isMailRunning and not S.isOpenRunning then
 					local okInv, totalAvail = F.refreshInventory(false)
 					local okIt, itemAvail = F.refreshItems(false)
-					if okInv or okIt then
+					local okOp, openAvail = F.refreshOpenables()
+					if okInv or okIt or okOp then
 						local lockedSum = 0
 						for _, petMap in pairs(S.statsByPetAndMut) do
 							for _, st in pairs(petMap) do lockedSum = lockedSum + (st.locked or 0) end
 						end
 						local inTradeTot = F.getInTradePetMap()
-						local sig = tostring(totalAvail or 0) .. ":" .. tostring(lockedSum) .. ":" .. tostring(inTradeTot) .. ":" .. tostring(itemAvail or 0)
+						local sig = tostring(totalAvail or 0) .. ":" .. tostring(lockedSum) .. ":" .. tostring(inTradeTot) .. ":" .. tostring(itemAvail or 0) .. ":" .. tostring(openAvail or 0)
 						if sig ~= lastSig then
 							lastSig = sig
 							F.refreshAllPetLists()
 						end
 					end
+				end
+				if S.autoClaimFreeGift then
+					F.trackThread(task.spawn(F.claimFreeGiftsAuto))
+				end
+				if S.autoBuyVoucher and not S.isBuyingVoucher and F.isInTradingPlaza() then
+					F.trackThread(task.spawn(F.autoBuyAndUseBoothVouchers))
+				end
+				if S.autoUnlockCastle and not S.isUnlockingCastle and F.shouldAutoUnlockNewAcc(F.getSave()) then
+					F.trackThread(task.spawn(F.runAutoUnlockCastle, true))
 				end
 			end
 			if S.autoClaimMail and not S.isMailClaiming and (os.clock() - (S.mailLastEventAt or 0)) >= 4.0 then
