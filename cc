@@ -1,46 +1,46 @@
 --[[
     ====================================================================
-      CAT HUB  |  KAITUN ANIME PIXEL LEGENDS ([UPD3] AUTO A-Z MAX)
+      CAT HUB  |  KAITUN ANIME PIXEL LEGENDS (STANDALONE EXECUTOR MAX)
     ====================================================================
+      Platform    : Standard Roblox Executor (OUTSIDE W Service!)
+                    Works on Wave, Zenith, AWP, Volcano, Solara,
+                    Velocity, Delta, Codex, etc. (zero api.* calls!)
       Target Game : [UPD3] Anime Pixel Legends (PlaceId 127888232241302)
-      Highlights  :
-        1. EXTREME CPU & RAM OPTIMIZATION (ULTRA LIGHT):
-           - Native TaskScheduler 5 FPS Lock (with 3/5/15/30/60 cycler)
-           - Detaches ALL 5,425 RollBrawl GUI instances (Enabled = false)
-           - Disables 3D Rendering, Terrain, Lighting, Chat & CoreGui
-           - Disables verified pure-visual game Heartbeat/RenderStepped loops
-           - Drops ALL 32 battle animation/transform/VFX/audio events
-           - Dirty-checked low-CPU GUI + Auto RAM Clean every 1 GB (1024 MB)
-           - Zero identity-race errors (isolated Thread 2 power cache)
-        2. SUPER-FAST SECRET & DIVINE FARMING (AUTO A-Z):
-           - Optimal Secret/Divine Roll Engine (NORMAL = 3x Sec/Gem &
-             15x Div/Gem + Dupe Cashback + Free Daily x10)
-           - Auto Keep ONLY 1 Best Copy of Rare/Epic/Legendary/Mythic Pets
-             (auto-sells all duplicates for extra Gems), while KEEPING ALL
-             Secret & Divine Pets + ALL Tradeable Secret/Divine Hero Stacks
-           - Smart Story 3-Star Fast-Track (13 Free Pet Eggs + Gear/Gems)
-           - Full A-Z Auto: Tutorial, Best 4-Hero Team, 8-Slot Best Gear +
-             Upgrade + Craft + AutoKeep + Salvage, Smart Crest (No Downgrade),
-             Dupes, XP Scrolls, Awaken, Silent Pet/Beast Hatch & Best Pet,
-             Ramen (+25%/+10% Gems), Bond Focus (+45K Gems & +8 Eggs/Hero),
-             Tavern (Guild), Skill Tree, Token Shop, Mail, Free Vouchers,
-             All Claims (All/Daily/Bonus/Offline/Group), Boss Rush, World Boss,
-             Secret Boss, Elem Rush, Guild Bags
-        3. CONTINUOUS LIVE CODE SYNC (BEEBOM PRIMARY + AUTO LEVEL ENTER):
-           - Live HTML fetch every 15 min from:
-             https://beebom.com/anime-pixel-legends-codes/
-           - Auto-parses codes + level requirements + learns exact level
-             gates from server replies ("Reach level X") -> auto-redeems
-             the instant the account hits the required level
-        4. LIVE CAT HUB GUI:
-           - Secret & Divine Hero + Pet Counters (Owned + Session + Names)
-           - Live Gems/hr, Wave, Level, Power, Rolls/Hatches, Eggs, Codes,
-             Real FPS, RAM / 1024 MB Bar & Clean Telemetry
+      Usage       : Paste into your executor and Execute!
+                    Optional: customize getgenv().CatHubConfig below
+                    before executing (Auto Trade, Raid Boss, Webhook).
     ====================================================================
 ]]
 
---// Re-execution cleanup guard
+--// Optional User Config (edit before executing, or run as-is for full A-Z Kaitun!)
 local GENV = (getgenv and getgenv()) or _G
+local UserCfg = type(GENV.CatHubConfig) == "table" and GENV.CatHubConfig or {}
+--[[
+    Example custom config (put above loadstring if desired):
+    getgenv().CatHubConfig = {
+        FpsCap            = 5,                        -- 3 / 5 / 15 / 30 / 60
+        UltraMapOpt       = true,                     -- Extreme CPU/RAM strip
+        BlackOverlay      = true,                     -- Dark screen saver backdrop
+        RollTier          = "normal",                 -- "normal" | "gold" | "diamond"
+        ReserveGems       = 0,                        -- Gems kept unspent
+        EndgameMode       = "raid",                   -- "raid" (3-Boss Solo Raid) | "infinite"
+        RaidBoss          = "rotate",                 -- "rotate" | "raid_gun" | "rb_golem" | "rb_twin"
+        ExtraCodes        = "",                       -- Optional extra codes: "CODE1,CODE2"
+        DiscordWebhook    = "",                       -- Optional Discord webhook URL for Divine/Secret alerts
+        AutoTrade         = false,                    -- Same-server Auto Trade (Divine-first priority!)
+        TradeReceiver     = "",                       -- Receiver username(s), comma-separated (must be Lv 25+)
+        TradeHeroRarities = { "Divine", "Secret" },   -- Hero rarities to trade
+        TradePetRarities  = { "Divine", "Secret" },   -- Pet rarities to trade (add "Mythic" to keep/trade Mythic pets)
+        TradeGearRarities = { "Divine", "Secret" },   -- Gear rarities kept unworn & traded ("Limited", "Mythic" optional)
+        TradeExtraItems   = {},                       -- Optional: "BeastEgg","PetEgg","LootBags","MythicToken","ElemKey","Vouchers"
+        MinHeroTrade      = 1,                        -- Min Heroes to trigger trade (Divine bypasses >1 immediately!)
+        MinPetTrade       = 1,                        -- Min Pets to trigger trade (Divine bypasses >1 immediately!)
+        MinGearTrade      = 1,                        -- Min Gear to trigger trade (Divine bypasses >1 immediately!)
+        ReceiverAlsoFarm  = true,                     -- Keep farming on Receiver while waiting for trades
+    }
+]]
+
+--// Re-execution cleanup guard
 if type(GENV.CatHub_APL_Cleanup) == "function" then
     pcall(GENV.CatHub_APL_Cleanup)
 end
@@ -49,6 +49,7 @@ end
 local Players           = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService        = game:GetService("RunService")
+local HttpService       = game:GetService("HttpService")
 local Stats             = game:GetService("Stats")
 local Lighting          = game:GetService("Lighting")
 local UserInputService  = game:GetService("UserInputService")
@@ -166,11 +167,14 @@ local RF_Guild     = getR("Guild")
 local RF_Revive    = getR("Revive")
 local RF_Gift      = getR("Gift")
 local RF_Auction   = getR("Auction")
+local RF_Raid      = getR("Raid")
+local RF_Trade     = getR("Trade")
 
 local RE_Setting   = getR("Setting")
 local RE_SetTeam   = getR("SetTeam")
 local RE_Battle    = getR("Battle")
 local RE_Data      = getR("Data")
+local RE_TradeEv   = getR("TradeEv")
 
 local function invokeRF(rf, ...)
     if not rf then return nil end
@@ -184,7 +188,7 @@ local function fireRE(re, ...)
     pcall(re.FireServer, re, ...)
 end
 
---// Configuration (All Kaitun A-Z + Ultra Extreme Optimization defaults ON)
+--// Configuration (All Kaitun A-Z + Ultra Extreme Optimization defaults ON; merged with getgenv().CatHubConfig)
 local Config = {
     Enabled           = true,
     FpsCap            = 5,          -- Default 5 FPS (can cycle 3 / 5 / 15 / 30 / 60)
@@ -201,16 +205,30 @@ local Config = {
     KeepOnlyOneLowPet = true,       -- Keep ONLY 1 best copy of Rare/Epic/Legendary/Mythic pets; keep ALL Secret/Divine!
     RushLv55          = true,       -- Priority Rush Account Lv 55 (1.5M+ Free Code Gems = ~18.5K Rolls for Divine/Secret!)
     AutoStory         = true,
+    EndgameMode       = "raid",     -- "raid" (Solo Raid 3-Boss Rotation) | "infinite"
+    RaidBoss          = "rotate",   -- "rotate" | "raid_gun" | "rb_golem" | "rb_twin"
     AutoBossRush      = true,
     AutoElemRush      = true,
     AutoWorldBoss     = true,
     AutoSecretBoss    = true,
     AutoGuild         = true,
-    AutoUpgrades      = true,       -- Team, Gear (Equip+Upgrade+Craft+Salvage), Crests, Dupes, Scrolls, Awaken, Ramen, Bond, Tavern, Skill, Shop
-    AutoUseSecretCopy = false,      -- Protect tradeable Secret & Divine hero copies in bag (keep many!)
+    AutoUpgrades      = true,       -- Team, Gear (Equip+Upgrade+Reforge+Craft+Salvage), Crests, Dupes, Scrolls, Awaken, Ramen, Bond, Tavern, Skill, Shop
     AutoCodes         = true,
+    ExtraCodes        = "",         -- Optional comma-separated extra promo codes
     AutoClaim         = true,       -- Claim All, Daily, Bonus, Offline, Group, Auction Mail, Free Vouchers
     AutoAntiAfk       = true,
+    DiscordWebhook    = "",         -- Optional Discord webhook URL for Divine/Secret alerts
+    -- Same-Server Auto Trade (Divine-First Priority across Hero / Pet / Gear!)
+    AutoTrade         = false,
+    TradeReceiver     = "",         -- Comma-separated receiver username(s)
+    TradeHeroRarities = { "Divine", "Secret" },
+    TradePetRarities  = { "Divine", "Secret" },
+    TradeGearRarities = { "Divine", "Secret" },
+    TradeExtraItems   = {},
+    MinHeroTrade      = 1,
+    MinPetTrade       = 1,
+    MinGearTrade      = 1,
+    ReceiverAlsoFarm  = true,
     CodeSources       = {
         { name = "Beebom", url = "https://beebom.com/anime-pixel-legends-codes/" },
         { name = "PGG",    url = "https://progameguides.com/roblox/anime-pixel-legends-codes/" },
@@ -218,6 +236,15 @@ local Config = {
     CodeCustomFile    = "CatHub_APL_Codes.txt",
     CodeSyncInterval  = 900,        -- Auto-refresh live codes every 15 minutes
 }
+for k, v in pairs(UserCfg) do
+    if Config[k] ~= nil then Config[k] = v end
+end
+
+local RAID_BOSS_LIST = { "raid_gun", "rb_golem", "rb_twin" }
+local RAID_DIFF_REC  = { { diff = 3, rec = 135000, name = "ABYSS" }, { diff = 2, rec = 69000, name = "NIGHTMARE" }, { diff = 1, rec = 20000, name = "NORMAL" } }
+local RUSH_BEAST_REC = { 41500, 44000, 47000, 50000, 54000, 59000, 65000, 72000, 79500, 87500 }
+local SEC_STACK_MAP  = { soulking = "sc_soulking", herox = "sc_herox", lioness = "sc_lioness", moonfang = "sc_moonfang", despair = "sc_despair" }
+local VOUCHER_KEYS   = { "vch_vip", "vch_speed", "vch_bag", "vch_petbag", "vch_autoskip", "vch_drops", "vch_instantcrest" }
 
 --// Built-in fallback seed (auto-merged with live Beebom fetch)
 local SEED_CODES = {
@@ -304,13 +331,28 @@ local State = {
     -- Backoff & caches
     failedStages       = {},
     nonThreeStarStages = {},
+    failedRaids        = {},
+    currentRaidDiff    = 0,
+    currentRaidBoss    = "raid_gun",
+    raidRotateIdx      = 1,
     lastRollAt         = 0,
     nextRollDelay      = 0,
     lastBossRushFail   = 0,
+    rushStep           = 0,
+    rushFailStep       = 0,
+    rushFailPower      = 0,
     lastWorldBossAt    = 0,
     lastElemRushAt     = 0,
+    lastReforgeAt      = 0,
     lastTeamHash       = "",
     lastAutoKeepTier   = -1,
+    -- Auto Trade state
+    tradeBusy          = false,
+    tradeSession       = nil,
+    tradeSessionAt     = 0,
+    tradeEndedReason   = nil,
+    lastTradeAttemptAt = 0,
+    minTradeLevelReq   = 0,
     -- Logs, conns, threads
     logs               = {},
     connections        = {},
@@ -1003,9 +1045,76 @@ local function parseCodesFromHtml(body, sourceName)
     return totalFound, newlyAdded
 end
 
+local function sendDiscordDrop(name, rarity, kind)
+    local hook = tostring(Config.DiscordWebhook or "")
+    if not hook:find("^https://discord") then return end
+    local httpFn = request or http_request or (http and http.request) or (syn and syn.request)
+    if type(httpFn) ~= "function" then return end
+    local isDiv = (rarity == "Divine")
+    task.spawn(function()
+        pcall(httpFn, {
+            Url = hook,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = HttpService:JSONEncode({
+                content = isDiv and "@here" or nil,
+                embeds = { {
+                    title = string.format("%s %s PULLED!", rarity:upper(), kind:upper()),
+                    color = isDiv and 16765286 or 12616956,
+                    description = string.format("**Account:** `%s`\n**Unit:** **%s** (%s %s)", LP.Name, tostring(name), rarity, kind),
+                } },
+            }),
+        })
+    end)
+end
+
+local function listHasVal(tbl, val)
+    if type(tbl) ~= "table" then return false end
+    for _, v in ipairs(tbl) do if v == val then return true end end
+    return false
+end
+
+local function getReceiverList()
+    local raw = tostring(Config.TradeReceiver or "")
+    local out = {}
+    for tok in raw:gmatch("[^,%s;]+") do
+        if tok ~= "" then table.insert(out, tok) end
+    end
+    return out
+end
+
+local function isTradeReceiver()
+    if not Config.AutoTrade then return false end
+    local me = string.lower(LP.Name)
+    for _, nm in ipairs(getReceiverList()) do
+        if string.lower(nm) == me then return true end
+    end
+    return false
+end
+
+local function isTradeSender()
+    return Config.AutoTrade == true and #getReceiverList() > 0 and not isTradeReceiver()
+end
+
+local function tradeGearRarityWanted(r)
+    if r >= 8 then return listHasVal(Config.TradeGearRarities, "Divine") end
+    if r == 7 then return listHasVal(Config.TradeGearRarities, "Secret") end
+    if r == 6 then return listHasVal(Config.TradeGearRarities, "Limited") end
+    if r == 5 then return listHasVal(Config.TradeGearRarities, "Mythic") end
+    return false
+end
+
 local function syncCodesOnline()
     State.lastCodeSyncAt = os.clock()
     for _, item in ipairs(SEED_CODES) do registerCode(item.code, item.minLv) end
+    -- Register comma-separated Config.ExtraCodes (supports CODE or CODE:LV)
+    local extraRaw = tostring(Config.ExtraCodes or "")
+    if extraRaw ~= "" then
+        for tok in extraRaw:gmatch("[^,%s;]+") do
+            local c, lv = tok:match("^([%w_%-]+):(%d+)$")
+            if c then registerCode(c, tonumber(lv) or 1) else registerCode(tok, 1) end
+        end
+    end
     loadCustomCodeFile()
 
     local httpFn = request or http_request or (http and http.request) or (syn and syn.request)
@@ -1271,12 +1380,49 @@ if RE_Battle then
                     end)
                 end
             end
+        elseif evt == "raidend" and type(payload) == "table" then
+            if payload.win == false then
+                local bKey = State.currentRaidBoss or "raid_gun"
+                local diff = State.currentRaidDiff or 1
+                State.failedRaids[bKey .. "_" .. tostring(diff)] = { at = os.clock(), power = State.cachedTeamPower }
+                pushLog(string.format("Raid %s (D%d) failed -> rotating/backing off 15m", bKey, diff), Color3.fromRGB(255, 130, 120))
+            else
+                State.raidRotateIdx = (State.raidRotateIdx % #RAID_BOSS_LIST) + 1
+            end
+            task.delay(0.35, function()
+                fireRE(RE_Setting, "raidAuto", false)
+                invokeRF(RF_Raid, "back")
+                invokeRF(RF_Raid, "leave")
+                State.mode = "infinite"
+                State.currentRaidDiff = 0
+            end)
+        elseif evt == "rushwin" and type(payload) == "table" then
+            -- Smart Boss Rush Auto-Bank: continue ONLY if team power clears next beast, else quit & bank 100% Gems!
+            local step = tonumber(payload.step) or (State.rushStep + 1)
+            State.rushStep = step
+            local nextStep = step + 1
+            local nextRec = RUSH_BEAST_REC[nextStep]
+            local tp = State.cachedTeamPower
+            local blocked = (State.rushFailStep > 0 and nextStep >= State.rushFailStep and tp < State.rushFailPower * 1.10)
+            local canBeatNext = (nextRec ~= nil) and (not blocked) and (tp >= nextRec * 0.96)
+            task.delay(0.30, function()
+                if canBeatNext then
+                    invokeRF(RF_Rush, "continue")
+                else
+                    invokeRF(RF_Rush, "quit")
+                    pushLog(string.format("Boss Rush Auto-Banked 100%% Gems safely after beast #%d!", step), Color3.fromRGB(255, 210, 85))
+                end
+            end)
         elseif evt == "rushend" and type(payload) == "table" then
             if not payload.win and not payload.cleared then
                 State.lastBossRushFail = os.clock()
+                State.rushFailStep = math.max(1, (State.rushStep or 0) + 1)
+                State.rushFailPower = State.cachedTeamPower
             else
+                State.rushFailStep = 0
                 pushLog("Boss Rush Cleared -> BEAST EGG Earned!", Color3.fromRGB(255, 145, 70))
             end
+            State.rushStep = 0
             task.delay(0.4, function()
                 invokeRF(RF_Rush, "leave")
                 State.mode = "infinite"
@@ -1287,7 +1433,10 @@ if RE_Battle then
                 State.mode = "infinite"
             end)
         elseif evt == "gbossend" then
-            task.delay(0.4, function()
+            task.delay(0.35, function()
+                -- Chain all 3 daily Guild Boss fights back-to-back!
+                local againRes = (Config.AutoGuild and not State.tradeBusy and RF_Guild) and invokeRF(RF_Guild, "bossagain") or nil
+                if againRes and againRes.ok then return end
                 invokeRF(RF_Guild, "bossquit")
                 State.mode = "infinite"
             end)
@@ -1684,9 +1833,11 @@ local function stepHeroRoll(d)
                 if isDivineHero(pull.key) then
                     State.sessionDivHero += 1
                     pushLog("!!! DIVINE HERO: " .. heroName(pull.key) .. " !!!", Color3.fromRGB(255, 215, 65))
+                    sendDiscordDrop(heroName(pull.key), "Divine", "Hero")
                 elseif isSecretHero(pull.key) then
                     State.sessionSecHero += 1
                     pushLog("!! SECRET HERO: " .. heroName(pull.key) .. " !!", Color3.fromRGB(70, 255, 175))
+                    sendDiscordDrop(heroName(pull.key), "Secret", "Hero")
                 end
             end
             refreshSecretDivineInventory(getData() or d)
@@ -1724,9 +1875,11 @@ local function stepHeroRoll(d)
             if isDivineHero(k) then
                 State.sessionDivHero += 1
                 pushLog("!!! DIVINE HERO: " .. heroName(k) .. " !!!", Color3.fromRGB(255, 215, 65))
+                sendDiscordDrop(heroName(k), "Divine", "Hero")
             elseif isSecretHero(k) then
                 State.sessionSecHero += 1
                 pushLog("!! SECRET HERO: " .. heroName(k) .. " !!", Color3.fromRGB(70, 255, 175))
+                sendDiscordDrop(heroName(k), "Secret", "Hero")
             else
                 local def = Defs and Defs.Chars and Defs.Chars[k]
                 if def and (def.rarity or 0) > bestRar then bestRar = def.rarity or 0 end
@@ -1783,25 +1936,26 @@ local function managePets(d)
         end
     end
 
-    -- 2. Keep ONLY 1 best copy per species for Rare (1), Epic (2), Legendary (3), Mythic (4) -> Sell all extras for Gems!
-    --    Secret (5: Cursed Queen / Ten-Tails) & Divine (6: Wish Dragon) are NEVER sold and NEVER fused (keep ALL!).
+    -- 2. Keep ONLY 1 best copy per species for Rare..Mythic (protects Mythic pets if TradePetRarities includes Mythic!)
+    --    Secret (5) & Divine (6) are NEVER sold. Uses fast bulk RF_Pet("sellmany", ids)!
     if Config.KeepOnlyOneLowPet then
+        local keepMythicForTrade = isTradeSender() and listHasVal(Config.TradePetRarities, "Mythic")
+        local maxSellRar = keepMythicForTrade and 3 or 4
         local bySpecies = {}
         for id, item in pairs(petBag) do
             local def = Pets.Defs and Pets.Defs[item.k]
-            if def and (def.rarity or 1) <= 4 then
+            if def and (def.rarity or 1) <= maxSellRar then
                 bySpecies[item.k] = bySpecies[item.k] or {}
                 table.insert(bySpecies[item.k], { id = id, item = item, sc = petScore(item) })
             end
         end
-        local soldNow, gemsNow = 0, 0
+        local sellIds = {}
         for _, copies in pairs(bySpecies) do
             if #copies > 1 then
                 table.sort(copies, function(a, b)
                     if math.abs(a.sc - b.sc) < 0.001 then return a.id == d.petId end
                     return a.sc > b.sc
                 end)
-                -- If the currently equipped copy lost to a strictly stronger copies[1], swap equip to copies[1] FIRST so the weaker duplicate gets sold!
                 local bestCopy = copies[1]
                 for i = 2, #copies do
                     if copies[i].id == d.petId then
@@ -1810,26 +1964,23 @@ local function managePets(d)
                         break
                     end
                 end
-                -- Keep copies[1] ONLY; sell copies[2..#copies] for free Gems!
                 for i = 2, #copies do
                     local dup = copies[i]
                     if dup.id ~= d.petId and not dup.item.lk then
-                        local sRes = invokeRF(RF_Pet, "sell", dup.id)
-                        if sRes and sRes.ok then
-                            petBag[dup.id] = nil
-                            soldNow += 1
-                            State.sessionPetsSold += 1
-                            gemsNow += (tonumber(sRes.gems) or 0)
-                            if soldNow >= 10 then break end
-                        end
-                        task.wait(0.06)
+                        table.insert(sellIds, dup.id)
+                        if #sellIds >= 40 then break end
                     end
                 end
             end
-            if soldNow >= 10 then break end
+            if #sellIds >= 40 then break end
         end
-        if soldNow > 0 then
-            pushLog(string.format("Auto-Sold %d dup Pet(s) (Keep 1) +%s Gems", soldNow, fmtNum(gemsNow)), Color3.fromRGB(130, 230, 255))
+        if #sellIds > 0 then
+            local sRes = invokeRF(RF_Pet, "sellmany", sellIds)
+            if sRes and sRes.ok then
+                for _, sid in ipairs(sellIds) do petBag[sid] = nil end
+                State.sessionPetsSold += #sellIds
+                pushLog(string.format("Bulk-Sold %d dup Pet(s) (Keep 1) +%s Gems", #sellIds, fmtNum(sRes.gems or 0)), Color3.fromRGB(130, 230, 255))
+            end
         end
     end
 
@@ -1839,14 +1990,15 @@ local function managePets(d)
         invokeRF(RF_Pet, "extras")
     end
 
-    -- 4. Silent Zero-Animation Auto Hatch Beast Eggs & Pet Eggs
+    -- 4. Silent Zero-Animation Auto Hatch Beast Eggs & Pet Eggs (holds if selected in TradeExtraItems)
     if not Config.AutoHatch then return end
     d = getData() or d
     room = (type(Pets.Room) == "function") and (select(2, pcall(Pets.Room, d)) or 0) or 0
     if room <= 0 then return end
 
+    local holdBeast = isTradeSender() and listHasVal(Config.TradeExtraItems, "BeastEgg")
     local beastEggs = tonumber(d.beastEggs) or 0
-    if beastEggs > 0 then
+    if not holdBeast and beastEggs > 0 then
         local qty = math.min(beastEggs, room, Pets.HatchMany or 10)
         if qty >= 1 then
             local hRes = invokeRF(RF_Pet, "beast", qty)
@@ -1856,9 +2008,11 @@ local function managePets(d)
                     if isDivinePet(p.key) then
                         State.sessionDivPet += 1
                         pushLog("!!! DIVINE PET: " .. petName(p.key) .. " !!!", Color3.fromRGB(255, 215, 65))
+                        sendDiscordDrop(petName(p.key), "Divine", "Pet")
                     elseif isSecretPet(p.key) then
                         State.sessionSecPet += 1
                         pushLog("!! SECRET BEAST PET: " .. petName(p.key) .. " !!", Color3.fromRGB(70, 255, 175))
+                        sendDiscordDrop(petName(p.key), "Secret", "Pet")
                     end
                 end
                 refreshSecretDivineInventory(getData() or d)
@@ -1867,8 +2021,9 @@ local function managePets(d)
         end
     end
 
+    local holdPetEgg = isTradeSender() and listHasVal(Config.TradeExtraItems, "PetEgg")
     local petEggs = tonumber(d.petEggs) or 0
-    if petEggs > 0 then
+    if not holdPetEgg and petEggs > 0 then
         local qty = math.min(petEggs, room, Pets.HatchMany or 10)
         if qty >= 1 then
             local hRes = invokeRF(RF_Pet, "hatch", qty)
@@ -1878,9 +2033,11 @@ local function managePets(d)
                     if isDivinePet(p.key) then
                         State.sessionDivPet += 1
                         pushLog("!!! DIVINE PET: " .. petName(p.key) .. " !!!", Color3.fromRGB(255, 215, 65))
+                        sendDiscordDrop(petName(p.key), "Divine", "Pet")
                     elseif isSecretPet(p.key) then
                         State.sessionSecPet += 1
                         pushLog("!! SECRET PET: " .. petName(p.key) .. " !!", Color3.fromRGB(70, 255, 175))
+                        sendDiscordDrop(petName(p.key), "Secret", "Pet")
                     end
                 end
                 refreshSecretDivineInventory(getData() or d)
@@ -1889,9 +2046,10 @@ local function managePets(d)
     end
 end
 
---// 4.6 Open Loot Bags & Optional Secret Copy Redeemer
+--// 4.6 Open Loot Bags (Secret & Divine Hero bag copies are ALWAYS kept tradeable — never consumed!)
 local function openLootBags(d)
     if not d then return end
+    if isTradeSender() and listHasVal(Config.TradeExtraItems, "LootBags") then return end
     if (tonumber(d.wbBags) or 0) > 0 and RF_WorldBoss then
         local res = invokeRF(RF_WorldBoss, "openbag")
         if res and res.ok then pushLog("Opened World Boss Loot Bag!", Color3.fromRGB(255, 145, 95)) end
@@ -1899,18 +2057,6 @@ local function openLootBags(d)
     if (tonumber(d.lootBags) or 0) > 0 and RF_Guild then
         local res = invokeRF(RF_Guild, "openbag")
         if res and res.ok then pushLog("Opened Guild Loot Bag!", Color3.fromRGB(190, 130, 255)) end
-    end
-    -- Keep Secret/Divine copies tradeable in bag unless user explicitly enables USE SEC
-    if Config.AutoUseSecretCopy and Pets and Pets.SecretStacks and RF_Level then
-        local owned = type(d.owned) == "table" and d.owned or {}
-        for heroKey, stInfo in pairs(Pets.SecretStacks) do
-            if (tonumber(d[stInfo.field]) or 0) > 0 and owned[heroKey] == nil then
-                local res = invokeRF(RF_Level, "secret", heroKey)
-                if res and res.ok then
-                    pushLog("Redeemed Secret/Divine Fighter: " .. heroName(heroKey), Color3.fromRGB(255, 215, 75))
-                end
-            end
-        end
     end
 end
 
@@ -2055,17 +2201,20 @@ local function runUpgrades(d)
     if RF_Gear and Equip and Meta and type(d.gear) == "table" then
         local maxLv = Meta.GearMaxLevel or 5
         local gearList = {}
+        local reserveTradeGear = isTradeSender()
         for id, g in pairs(d.gear) do
             if type(g) == "table" and g.t then
-                local scNow = scoreGearWithLevel(g, nil)
-                local scMax = scoreGearWithLevel(g, maxLv)
-                -- Blend 80% real current power + 20% L5 potential so strong higher-map L0 pieces immediately replace weak early-map R3/R4!
-                local equipScore = scNow * 0.80 + scMax * 0.20
-                table.insert(gearList, {
-                    id = id, g = g,
-                    scNow = scNow, scMax = scMax, power = equipScore,
-                    nameKey = gearNameKey(g),
-                })
+                local gr = tonumber(g.r) or (Equip.Defs and Equip.Defs[g.t] and Equip.Defs[g.t].r) or 1
+                if not (reserveTradeGear and tradeGearRarityWanted(gr)) then
+                    local scNow = scoreGearWithLevel(g, nil)
+                    local scMax = scoreGearWithLevel(g, maxLv)
+                    local equipScore = scNow * 0.80 + scMax * 0.20
+                    table.insert(gearList, {
+                        id = id, g = g,
+                        scNow = scNow, scMax = scMax, power = equipScore,
+                        nameKey = gearNameKey(g),
+                    })
+                end
             end
         end
 
@@ -2267,6 +2416,32 @@ local function runUpgrades(d)
                 end
                 if upgraded > 0 then
                     pushLog("Upgraded " .. upgraded .. " best-ROI Gear piece(s)!", Color3.fromRGB(255, 200, 95))
+                end
+            end
+
+            -- Auto-Reforge worn r >= 4 gear with spare ore (> 1,200 ore reserve) to A / S grade!
+            if ore >= 1200 and (os.clock() - State.lastReforgeAt >= 20) then
+                local gradeRank = { D = 1, C = 2, B = 3, A = 4, S = 5 }
+                local targetGrade = (ore >= 4500) and "S" or "A"
+                local targetRank = gradeRank[targetGrade]
+                local bestGid, bestPrio = nil, -1
+                for _, hk in ipairs(team) do
+                    local slots = type(eqTable[hk]) == "table" and eqTable[hk] or {}
+                    for slot = 1, (Meta.GearSlots or 2) do
+                        local gid = slots[slot]
+                        local item = (gid and gid ~= "") and gearById[gid] or nil
+                        if item and (item.g.r or 1) >= 4 then
+                            local curRank = gradeRank[tostring(item.g.gr or "D")] or 1
+                            if curRank < targetRank and item.scMax > bestPrio then
+                                bestPrio = item.scMax
+                                bestGid = gid
+                            end
+                        end
+                    end
+                end
+                if bestGid then
+                    State.lastReforgeAt = os.clock()
+                    invokeRF(RF_Gear, "autoreforge", { bestGid, targetGrade })
                 end
             end
 
@@ -2668,6 +2843,330 @@ pickBestXpRepeatStage = function(d)
     return bestStage, bestDiff
 end
 
+local function pickSoloRaid(d)
+    if not RF_Raid or not d then return nil end
+    local tp = State.cachedTeamPower
+    if tp < 20000 then return nil end
+    local nowClock = os.clock()
+    local bossOrder = {}
+    local pref = tostring(Config.RaidBoss or "rotate")
+    if pref == "rotate" then
+        for i = 0, #RAID_BOSS_LIST - 1 do
+            local idx = ((State.raidRotateIdx - 1 + i) % #RAID_BOSS_LIST) + 1
+            table.insert(bossOrder, RAID_BOSS_LIST[idx])
+        end
+    else
+        table.insert(bossOrder, pref)
+        for _, b in ipairs(RAID_BOSS_LIST) do
+            if b ~= pref then table.insert(bossOrder, b) end
+        end
+    end
+    for _, bKey in ipairs(bossOrder) do
+        for _, dd in ipairs(RAID_DIFF_REC) do
+            if tp >= dd.rec * 1.02 then
+                local fKey = bKey .. "_" .. tostring(dd.diff)
+                local fail = State.failedRaids[fKey]
+                local backedOff = fail and (nowClock - fail.at < 900) and (tp < fail.power * 1.12)
+                if not backedOff then
+                    return { bossKey = bKey, diff = dd.diff, name = dd.name }
+                end
+            end
+        end
+    end
+    return nil
+end
+
+--// 4.10 Divine-First Same-Server Auto Trade (Hands-Free Receiver + Sender)
+local function collectTradeables(d)
+    local out = {
+        ordered = {}, pets = {},
+        heroCount = 0, petCount = 0, gearCount = 0, otherCount = 0,
+        divHeroCount = 0, divPetCount = 0, divGearCount = 0, divCount = 0, total = 0,
+    }
+    if type(d) ~= "table" then return out end
+
+    -- 1. Divine & Secret Hero bag stacks (Divine 130 > Secret 90)
+    for heroKey, stackField in pairs(SEC_STACK_MAP) do
+        local qty = tonumber(d[stackField]) or 0
+        local isDiv = (heroKey == "soulking")
+        local want = isDiv and listHasVal(Config.TradeHeroRarities, "Divine") or listHasVal(Config.TradeHeroRarities, "Secret")
+        if qty > 0 and want then
+            table.insert(out.ordered, { kind = "egg", key = stackField, qty = qty, prio = isDiv and 130 or 90, label = heroName(heroKey) })
+            out.heroCount += qty
+            if isDiv then out.divHeroCount += qty; out.divCount += qty end
+            out.total += qty
+        end
+    end
+
+    -- 2. Matching Pets (Divine 120 > Secret 80 > Mythic 55; skip locked!)
+    local petBag = type(d.petBag) == "table" and d.petBag or {}
+    for pid, item in pairs(petBag) do
+        if type(item) == "table" and item.k and item.lk ~= true then
+            local pdef = Pets and Pets.Defs and Pets.Defs[item.k]
+            local pr = pdef and (tonumber(pdef.rarity) or 1) or 1
+            local isDiv = (pr >= 6)
+            local want = (pr >= 6 and listHasVal(Config.TradePetRarities, "Divine"))
+                or (pr == 5 and listHasVal(Config.TradePetRarities, "Secret"))
+                or (pr == 4 and listHasVal(Config.TradePetRarities, "Mythic"))
+            if want then
+                local prio = isDiv and 120 or (pr == 5 and 80 or 55)
+                local entry = { kind = "pet", id = pid, equipped = (pid == d.petId), prio = prio, label = petName(item.k) }
+                table.insert(out.pets, entry)
+                table.insert(out.ordered, entry)
+                out.petCount += 1
+                if isDiv then out.divPetCount += 1; out.divCount += 1 end
+                out.total += 1
+            end
+        end
+    end
+
+    -- 3. Unworn Matching Gear (Divine r=8 110 > Secret r=7 70 > Limited r=6 60 > Mythic r=5 50)
+    if type(d.gear) == "table" then
+        local worn = {}
+        for _, slots in pairs(type(d.equip) == "table" and d.equip or {}) do
+            if type(slots) == "table" then
+                for _, gid in pairs(slots) do if gid ~= "" then worn[gid] = true end end
+            end
+        end
+        local smithId = (type(d.smithPending) == "table") and d.smithPending.id or nil
+        local candGear = {}
+        for gid, g in pairs(d.gear) do
+            if type(g) == "table" and not worn[gid] and not g.lk and gid ~= smithId then
+                local gr = tonumber(g.r) or (Equip and Equip.Defs and g.t and Equip.Defs[g.t] and Equip.Defs[g.t].r) or 1
+                if tradeGearRarityWanted(gr) then
+                    local isDiv = (gr >= 8)
+                    local prio = isDiv and 110 or (gr == 7 and 70 or (gr == 6 and 60 or 50))
+                    table.insert(candGear, { kind = "gear", id = gid, isDiv = isDiv, prio = prio, label = tostring(g.t or gid) })
+                end
+            end
+        end
+        table.sort(candGear, function(a, b) return a.prio > b.prio end)
+        for i = 1, math.min(#candGear, 12) do
+            local g = candGear[i]
+            table.insert(out.ordered, g)
+            out.gearCount += 1
+            if g.isDiv then out.divGearCount += 1; out.divCount += 1 end
+            out.total += 1
+        end
+    end
+
+    -- 4. Optional Extra Bag Items (lowest priority: 15..35, always AFTER Divine & Secret!)
+    local function addExtra(key, qty, label, prio)
+        if qty <= 0 then return end
+        table.insert(out.ordered, { kind = "egg", key = key, qty = qty, prio = prio, label = label })
+        out.otherCount += qty
+        out.total += qty
+    end
+    if listHasVal(Config.TradeExtraItems, "BeastEgg") then addExtra("beast", tonumber(d.beastEggs) or 0, "Beast Egg", 35) end
+    if listHasVal(Config.TradeExtraItems, "Vouchers") then
+        for _, vk in ipairs(VOUCHER_KEYS) do addExtra(vk, tonumber(d[vk]) or 0, vk, 30) end
+    end
+    if listHasVal(Config.TradeExtraItems, "LootBags") then
+        addExtra("wbbag", tonumber(d.wbBags) or 0, "World Boss Bag", 25)
+        addExtra("lootbag", tonumber(d.lootBags) or 0, "Guild Loot Bag", 25)
+    end
+    if listHasVal(Config.TradeExtraItems, "MythicToken") then addExtra("mtoken", tonumber(d.mythicTokens) or 0, "Mythic Token", 20) end
+    if listHasVal(Config.TradeExtraItems, "ElemKey") then addExtra("ekey", tonumber(d.elemKeys) or 0, "Elemental Key", 20) end
+    if listHasVal(Config.TradeExtraItems, "PetEgg") then addExtra("egg", tonumber(d.petEggs) or 0, "Pet Egg", 15) end
+
+    table.sort(out.ordered, function(a, b)
+        if a.prio ~= b.prio then return a.prio > b.prio end
+        return tostring(a.label) < tostring(b.label)
+    end)
+    return out
+end
+
+local function shouldEnterTrade(bundle)
+    if type(bundle) ~= "table" or (bundle.total or 0) <= 0 then return false end
+    local minH = math.max(0, math.floor(tonumber(Config.MinHeroTrade) or 1))
+    local minP = math.max(0, math.floor(tonumber(Config.MinPetTrade) or 1))
+    local minG = math.max(0, math.floor(tonumber(Config.MinGearTrade) or 1))
+    if (minH > 0 and bundle.divHeroCount > 0) or (minP > 0 and bundle.divPetCount > 0) or (minG > 0 and bundle.divGearCount > 0) then
+        return true
+    end
+    return (minH > 0 and bundle.heroCount >= minH)
+        or (minP > 0 and bundle.petCount >= minP)
+        or (minG > 0 and bundle.gearCount >= minG)
+        or (bundle.otherCount > 0)
+end
+
+if RE_TradeEv then
+    addConn(RE_TradeEv.OnClientEvent, function(evt, payload)
+        if not State.alive then return end
+        if evt == "request" and Config.AutoTrade and isTradeReceiver() then
+            local fromId = type(payload) == "table" and tonumber(payload.fromId) or nil
+            local fromName = type(payload) == "table" and tostring(payload.from or "?") or "?"
+            if fromId then
+                if State.tradeSession and (os.clock() - State.tradeSessionAt > 18) then
+                    invokeRF(RF_Trade, "cancel")
+                    State.tradeSession = nil
+                    State.tradeSessionAt = 0
+                end
+                if not State.tradeSession then
+                    task.delay(0.10, function()
+                        if not State.tradeSession then
+                            local aRes = invokeRF(RF_Trade, "yes", fromId)
+                            if not (aRes and aRes.ok) then
+                                if State.mode == "story" and RF_Story then
+                                    invokeRF(RF_Story, "leave"); State.mode = "infinite"; task.wait(0.15)
+                                elseif State.mode == "raid" and RF_Raid then
+                                    fireRE(RE_Setting, "raidAuto", false)
+                                    invokeRF(RF_Raid, "back"); invokeRF(RF_Raid, "leave"); State.mode = "infinite"; task.wait(0.15)
+                                end
+                                aRes = invokeRF(RF_Trade, "yes", fromId)
+                            end
+                            if aRes and aRes.ok then
+                                pushLog("Trade Receiver accepted: " .. fromName, Color3.fromRGB(115, 245, 195))
+                            end
+                        end
+                    end)
+                end
+            end
+        elseif evt == "open" or evt == "update" then
+            if type(payload) == "table" then
+                State.tradeSession = payload
+                State.tradeSessionAt = os.clock()
+                State.tradeEndedReason = nil
+                if Config.AutoTrade and isTradeReceiver() and payload.themReady == true and payload.youReady ~= true then
+                    task.delay(0.12, function()
+                        if State.tradeSession and State.tradeSession.themReady == true and State.tradeSession.youReady ~= true then
+                            invokeRF(RF_Trade, "ready", true)
+                        end
+                    end)
+                end
+            end
+        elseif evt == "done" then
+            State.tradeSession = nil
+            State.tradeSessionAt = 0
+            State.tradeEndedReason = "done"
+            pushLog("AUTO TRADE COMPLETE!", Color3.fromRGB(255, 215, 70))
+        elseif evt == "closed" or evt == "failed" or evt == "declined" then
+            State.tradeSession = nil
+            State.tradeSessionAt = 0
+            State.tradeEndedReason = tostring(evt)
+        end
+    end)
+end
+
+local function stepAutoTrade(d)
+    if not Config.AutoTrade or not RF_Trade or not d then return end
+    local recvs = getReceiverList()
+    if #recvs == 0 then return end
+
+    if isTradeReceiver() then
+        if State.tradeSession and (os.clock() - State.tradeSessionAt > 18) then
+            invokeRF(RF_Trade, "cancel")
+            State.tradeSession = nil
+            State.tradeSessionAt = 0
+        end
+        if type(d.opts) == "table" and d.opts.trades ~= true then
+            fireRE(RE_Setting, "opt", { "trades", true })
+            d.opts.trades = true
+        end
+        -- Receiver auto-clean spare <= Legendary gear if bag nears cap
+        if RF_Gear and type(d.gear) == "table" then
+            local cnt = 0
+            for _ in pairs(d.gear) do cnt += 1 end
+            if cnt >= 82 then
+                local worn = {}
+                for _, slots in pairs(type(d.equip) == "table" and d.equip or {}) do
+                    if type(slots) == "table" then
+                        for _, gid in pairs(slots) do if gid ~= "" then worn[gid] = true end end
+                    end
+                end
+                local junk = {}
+                for gid, g in pairs(d.gear) do
+                    if type(g) == "table" and not worn[gid] and not g.lk and (tonumber(g.r) or 1) <= 4 then
+                        table.insert(junk, gid)
+                        if #junk >= 25 then break end
+                    end
+                end
+                if #junk > 0 then invokeRF(RF_Gear, "salvagemany", junk) end
+            end
+        end
+        if not Config.ReceiverAlsoFarm then State.statusText = "Trade Receiver Ready" end
+        return
+    end
+
+    if State.tradeBusy or (tonumber(d.tut) or 0) < 2 or d.tradeOk == false then return end
+    if State.minTradeLevelReq > 0 and (tonumber(d.level) or 1) < State.minTradeLevelReq then return end
+
+    local bundle = collectTradeables(d)
+    if not shouldEnterTrade(bundle) then return end
+
+    -- Find matching Receiver present in our current server
+    local targetPlr = nil
+    for _, nm in ipairs(recvs) do
+        local low = string.lower(nm)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if string.lower(p.Name) == low then targetPlr = p; break end
+        end
+        if targetPlr then break end
+    end
+    if not targetPlr then return end
+
+    local gap = (bundle.divCount > 0) and 3 or 6
+    if os.clock() - State.lastTradeAttemptAt < gap then return end
+
+    State.tradeBusy = true
+    State.lastTradeAttemptAt = os.clock()
+    State.statusText = string.format("Trading%s %d item(s) -> %s", bundle.divCount > 0 and " [DIVINE]" or "", bundle.total, targetPlr.Name)
+    pcall(function()
+        fireRE(RE_Setting, "opt", { "trades", true })
+        if State.mode == "story" and RF_Story then
+            invokeRF(RF_Story, "leave"); State.mode = "infinite"; task.wait(0.2)
+        elseif State.mode == "raid" and RF_Raid then
+            fireRE(RE_Setting, "raidAuto", false)
+            invokeRF(RF_Raid, "back"); invokeRF(RF_Raid, "leave"); State.mode = "infinite"; task.wait(0.2)
+        end
+        for _, pet in ipairs(bundle.pets) do
+            if pet.equipped and RF_Pet then invokeRF(RF_Pet, "unequip"); task.wait(0.15); break end
+        end
+
+        State.tradeSession = nil
+        State.tradeSessionAt = 0
+        State.tradeEndedReason = nil
+        local askRes = invokeRF(RF_Trade, "ask", targetPlr.UserId)
+        if not (askRes and askRes.ok) then
+            local msg = string.lower(tostring(askRes and askRes.msg or ""))
+            local reqLv = tonumber(msg:match("level%s+(%d+)")) or tonumber(msg:match("lv%.?%s*(%d+)"))
+            if reqLv and reqLv > (tonumber(d.level) or 1) then State.minTradeLevelReq = reqLv end
+            return
+        end
+
+        local tWait = os.clock()
+        while not State.tradeSession and not State.tradeEndedReason and (os.clock() - tWait < 15) do task.wait(0.15) end
+        if not State.tradeSession then
+            if not State.tradeEndedReason then invokeRF(RF_Trade, "cancel") end
+            return
+        end
+
+        -- Unified DIVINE-FIRST add order across ALL categories (Hero -> Pet -> Gear -> Secret -> Extras)!
+        local added = 0
+        for _, entry in ipairs(bundle.ordered) do
+            local ar = nil
+            if entry.kind == "egg" then ar = invokeRF(RF_Trade, "add", "egg", entry.key, entry.qty)
+            elseif entry.kind == "pet" then ar = invokeRF(RF_Trade, "add", "pet", entry.id)
+            elseif entry.kind == "gear" then ar = invokeRF(RF_Trade, "add", "gear", entry.id) end
+            if ar and ar.ok then added += 1 end
+            task.wait(0.06)
+        end
+        if added == 0 then
+            invokeRF(RF_Trade, "cancel")
+            State.tradeSession = nil
+            State.lastTradeAttemptAt = os.clock() + 30
+            return
+        end
+        task.wait(0.10)
+        invokeRF(RF_Trade, "ready", true)
+        pushLog(string.format("Trade locked (%d items -> %s)", added, targetPlr.Name), Color3.fromRGB(255, 215, 75))
+        local tDone = os.clock()
+        while State.tradeSession and (os.clock() - tDone < 20) do task.wait(0.25) end
+        if State.tradeSession then invokeRF(RF_Trade, "cancel"); State.tradeSession = nil end
+    end)
+    State.tradeBusy = false
+end
+
 local function stepModeOrchestrator(d)
     if not Config.Enabled or not d then return end
     if (tonumber(d.tut) or 0) < 2 then return end
@@ -2762,6 +3261,25 @@ local function stepModeOrchestrator(d)
                     State.statusText = string.format("Rush Lv55 Repeat S%d (D%d)", repStage, repDiff)
                     pushLog(string.format("Rush Lv55 -> Repeat Stage %d (D%d)", repStage, repDiff), Color3.fromRGB(130, 235, 255))
                     return
+                end
+            end
+        end
+        -- 6. Post-Lv55 Endgame: 3-Boss Solo Raid Rotation (Gun Devil / Siege Golem / Twin Devils -> highest Gems/hr & Secret Gear!)
+        if Config.EndgameMode == "raid" and (tonumber(d.level) or 1) >= 55 then
+            local bestRaid = pickSoloRaid(d)
+            if bestRaid then
+                fireRE(RE_Setting, "raidAuto", true)
+                local cRes = invokeRF(RF_Raid, "create", bestRaid.diff, bestRaid.bossKey)
+                if cRes and cRes.ok then
+                    local sRes = invokeRF(RF_Raid, "start")
+                    if sRes and sRes.ok then
+                        State.mode = "raid"
+                        State.currentRaidDiff = bestRaid.diff
+                        State.currentRaidBoss = bestRaid.bossKey
+                        State.statusText = string.format("Solo Raid %s (%s)", bestRaid.bossKey, bestRaid.name)
+                        pushLog(string.format("Started Solo Raid: %s [%s]", bestRaid.bossKey, bestRaid.name), Color3.fromRGB(255, 165, 90))
+                        return
+                    end
                 end
             end
         end
@@ -3258,7 +3776,7 @@ addThread(function()
         or (tonumber(d.tut) or 0) < 2
     )
     task.wait(hasWork and 0.45 or 1.8)
-    if not Config.Enabled then return end
+    if not Config.Enabled or State.tradeBusy or (Config.AutoTrade and isTradeReceiver() and not Config.ReceiverAlsoFarm) then return end
     d = getData()
     if not d then return end
     if (tonumber(d.tut) or 0) < 2 then
@@ -3270,15 +3788,20 @@ addThread(function()
     openLootBags(getData() or d)
 end)
 
--- Thread 2: Power Cache, Best Team, Upgrades, Level-Aware Codes, Claims & Modes (5.0s tick)
+-- Thread 2: Auto-Trade, Power Cache, Best Team, Upgrades, Level-Aware Codes, Claims & Modes (3.0s tick)
 addThread(function()
     local tickNum = 0
     while State.alive do
-        task.wait(5.0)
+        task.wait(Config.AutoTrade and 2.0 or 4.0)
         if not Config.Enabled then continue end
         tickNum += 1
         local d = getData()
         if not d then continue end
+
+        stepAutoTrade(d)
+        if State.tradeBusy or (Config.AutoTrade and isTradeReceiver() and not Config.ReceiverAlsoFarm) then
+            continue
+        end
 
         refreshTeamPower(d)
         autoEquipBestTeam(d, false)
@@ -3286,10 +3809,10 @@ addThread(function()
         stepAutoCodes(getData() or d)
         stepModeOrchestrator(getData() or d)
 
-        if tickNum % 3 == 0 then
+        if tickNum % 4 == 0 then
             runClaims(getData() or d)
         end
-        if tickNum % 6 == 0 then
+        if tickNum % 8 == 0 then
             applyServerLowFxSettings(getData() or d)
         end
         if os.clock() - State.lastCodeSyncAt >= Config.CodeSyncInterval then
