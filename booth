@@ -1,0 +1,2816 @@
+--[[
+    ====================================================================
+      CAT HUB  |  AUTO AUCTION HOUSE  (STANDALONE — ANIME PIXEL LEGENDS)
+    ====================================================================
+      Target Game : [UPD3] Anime Pixel Legends (PlaceId 127888232241302)
+      Tabs        : All / Pet / Hero / Gear / Setting
+      Features    :
+        - Select All (per-tab continuous mode) or pick individual items
+        - Continuous auto-listing following exact in-game Auction rules:
+          Starting Price (MIN / -10% / +10% / Suggest), Buy Now (optional
+          + NO BUY NOW), Duration (15M / 30M / 1H / 2H), Stack Qty (-/+/MAX)
+        - Live Fee / 10% Tax / Net Gems / Active Slot / 15m Cooldown HUD
+        - Auto Claim Auction Mail (prevents 30-mail cap lock) & Auto Re-list
+        - Persistent SAVE + Rejoin Auto-Exec:
+            * Save while Auto Auction is ON  -> auto-exec & resume on rejoin
+            * Only pressing STOP then SAVE cancels auto-exec on rejoin
+    ====================================================================
+]]
+
+local _CATHUB_AUCTION_SRC = [===[
+local _SELF_BODY, _BOOT_TAIL = ...
+
+--// Re-execution cleanup guard (isolated from any other Cat Hub script)
+local GENV = (type(getgenv) == "function" and getgenv()) or _G
+if type(GENV.CatHub_AutoAuction_Cleanup) == "function" then
+    pcall(GENV.CatHub_AutoAuction_Cleanup)
+end
+
+--// Wait for game & LocalPlayer (safe for rejoin / autoexec boot)
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local UserInputService  = game:GetService("UserInputService")
+local TeleportService   = game:GetService("TeleportService")
+local CoreGui           = game:GetService("CoreGui")
+local VirtualUser       = nil
+pcall(function() VirtualUser = game:GetService("VirtualUser") end)
+
+local LP = Players.LocalPlayer
+while not LP do
+    task.wait(0.1)
+    LP = Players.LocalPlayer
+end
+
+--// Safe identity helper (identity 2 for game require(), identity 8 for GUI/CoreGui)
+local _getId = getthreadidentity
+local _setId = setthreadidentity
+local _idBusy = false
+
+local function ensureHighIdentity()
+    if type(_setId) == "function" then
+        pcall(_setId, 8)
+    end
+end
+
+local function asGameThread(fn, ...)
+    if type(_getId) == "function" and type(_setId) == "function" then
+        local t0 = os.clock()
+        while _idBusy and (os.clock() - t0 < 0.3) do
+            task.wait()
+        end
+        _idBusy = true
+        local prev = _getId()
+        _setId(2)
+        local ok, r1, r2, r3, r4 = pcall(fn, ...)
+        _setId(prev >= 8 and prev or 8)
+        _idBusy = false
+        return ok, r1, r2, r3, r4
+    end
+    return pcall(fn, ...)
+end
+
+--// Game modules & remotes (verified on PlaceId 127888232241302)
+local SharedFolder  = ReplicatedStorage:WaitForChild("Shared", 30)
+local ClientFolder  = ReplicatedStorage:WaitForChild("Client", 30)
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 30)
+if not (SharedFolder and ClientFolder and RemotesFolder) then
+    warn("[CatHub AutoAuction] Not Anime Pixel Legends — aborted.")
+    return
+end
+
+local RF_Auction = RemotesFolder:WaitForChild("Auction", 15)
+local RE_Data    = RemotesFolder:FindFirstChild("Data")
+if not RF_Auction then
+    warn("[CatHub AutoAuction] Remotes.Auction not found — aborted.")
+    return
+end
+
+local function safeReq(parent, name)
+    local inst = parent and parent:FindFirstChild(name)
+    if not inst then return nil end
+    local ok, mod = asGameThread(require, inst)
+    return ok and mod or nil
+end
+
+local Defs    = safeReq(SharedFolder, "Defs")
+local Meta    = safeReq(SharedFolder, "Meta")
+local Equip   = safeReq(SharedFolder, "Equip")
+local Pets    = safeReq(SharedFolder, "Pets")
+local Auction = safeReq(SharedFolder, "Auction")
+local MailMod = safeReq(SharedFolder, "Mail")
+local GameUI  = safeReq(ClientFolder, "UI")
+
+if not (Auction and Pets and Meta and GameUI) then
+    warn("[CatHub AutoAuction] Required game modules unavailable — aborted.")
+    return
+end
+
+local function getData()
+    if GameUI and type(GameUI.Data) == "function" then
+        local ok, d = pcall(GameUI.Data)
+        if ok and type(d) == "table" then
+            return d
+        end
+    end
+    return nil
+end
+
+local function serverNow()
+    local ok, t = pcall(workspace.GetServerTimeNow, workspace)
+    if ok and type(t) == "number" then
+        return math.floor(t)
+    end
+    return os.time()
+end
+
+--// Formatting helpers
+local function fmtCommas(n)
+    n = math.floor(tonumber(n) or 0)
+    local s = tostring(n)
+    local sign = ""
+    if s:sub(1, 1) == "-" then
+        sign = "-"
+        s = s:sub(2)
+    end
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    if out:sub(1, 1) == "," then out = out:sub(2) end
+    return sign .. out
+end
+
+local function fmtShort(n)
+    n = tonumber(n) or 0
+    if n >= 1e9 then return string.format("%.2fB", n / 1e9) end
+    if n >= 1e6 then return string.format("%.2fM", n / 1e6) end
+    if n >= 1e4 then return string.format("%.1fK", n / 1e3) end
+    return fmtCommas(n)
+end
+
+local function fmtTimeLeft(sec)
+    sec = math.floor(tonumber(sec) or 0)
+    if sec <= 0 then return "SAN SANG" end
+    if Auction and type(Auction.TimeText) == "function" then
+        return Auction.TimeText(sec)
+    end
+    if sec >= 3600 then
+        return string.format("%dH %dM", sec // 3600, (sec % 3600) // 60)
+    elseif sec >= 60 then
+        return string.format("%dM %dS", sec // 60, sec % 60)
+    end
+    return string.format("0:%02d", sec)
+end
+
+--// Persistence paths (per-account config + self-bootstrapping script copy)
+local DATA_DIR    = "CatHub_AutoAuction"
+local SCRIPT_PATH = DATA_DIR .. "/script.luau"
+local CONFIG_PATH = DATA_DIR .. "/config_" .. tostring(LP.UserId) .. ".json"
+
+local HAS_FS  = (type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function")
+local QOT_FN  = (type(queue_on_teleport) == "function" and queue_on_teleport)
+             or (type(queueonteleport) == "function" and queueonteleport)
+             or (type(syn) == "table" and type(syn.queue_on_teleport) == "function" and syn.queue_on_teleport)
+             or nil
+
+local function ensureDir()
+    if not HAS_FS then return false end
+    if type(isfolder) == "function" and type(makefolder) == "function" then
+        if not isfolder(DATA_DIR) then
+            pcall(makefolder, DATA_DIR)
+        end
+    end
+    return true
+end
+
+--// Default Settings (mirrors in-game Auction House Sell settings + automation)
+local HOURS_LIST = (type(Auction.Hours) == "table" and #Auction.Hours > 0) and Auction.Hours or { 0.25, 0.5, 1, 2 }
+local MAX_QTY    = tonumber(Auction.MaxQty) or 100
+local MIN_START  = tonumber(Auction.MinStart) or 1
+local MAX_PRICE  = tonumber(Auction.MaxPrice) or 1000000000000
+
+local Settings = {
+    startPrice       = 1000,   -- Starting bid in Gems (integer >= 1)
+    buyNowPrice      = nil,    -- Optional Buy Now price (> startPrice) or nil
+    hours            = 1,      -- 0.25 (15M) | 0.5 (30M) | 1 (1H) | 2 (2H)
+    stackQty         = 1,      -- 1..100 for stackable items (Hero stacks, eggs, keys, vouchers)
+    stackQtyMax      = false,  -- If true, always list math.min(have, MAX_QTY)
+    useSuggestedMin  = false,  -- If true, use Auction.UnitRange(item) min as starting price per item
+    autoClaimMail    = true,   -- Auto claim Auction mail (gems + unsold returned items)
+    autoRelistUnsold = true,   -- Re-select returned unsold items automatically
+    autoAntiAfk      = true,   -- Prevent 20m AFK kick
+    reserveGems      = 0,      -- Keep at least this many gems (never spend fee below reserve)
+    checkInterval    = 5,      -- Seconds between loop checks (mine poll stays >= 12s)
+}
+
+local State = {
+    alive            = true,
+    running          = false,  -- Live Auto Auction ON/OFF
+    savedAutoRunning = false,  -- Exact persisted flag on disk (cleared ONLY by Stop -> Save)
+    activeTab        = "All",  -- "All" | "Pet" | "Hero" | "Gear" | "Setting"
+    searchText       = "",
+    rarityFilter     = "ALL",  -- "ALL" | "DIVINE" | "SECRET" | "MYTHIC"
+    minimized        = false,
+    qotArmed         = false,
+    busy             = false,
+
+    -- Selection model
+    selectAll        = { All = false, Pet = false, Hero = false, Gear = false },
+    selectedKeys     = {},     -- [item.key] = true
+    relistSigs       = {},     -- [sig] = remainingCount (for unsold Pet/Gear that return with new bag IDs)
+
+    -- Live inventory cache
+    items            = {},     -- All currently sellable items
+    itemsByKey       = {},
+    lastListAt       = 0,
+    lastMineAt       = 0,
+    lastClaimAt      = 0,
+    lastBrowseAt     = 0,
+    pendingListUntil = 0,      -- Grace lock right after list returns ok/pending so we NEVER double-list
+    retryAfter       = 0,      -- Calm backoff timestamp when global AH shards (2,000 cap) are full
+    retryReason      = nil,
+    fullStreak       = 0,
+    globalTotal      = nil,
+    listedCount      = 0,
+    claimedCount     = 0,
+    statusLine       = "San sang — chon item & bam BAT AUTO",
+    logs             = {},
+
+    connections      = {},
+    threads          = {},
+    ui               = nil,
+}
+
+local function addConn(sig, fn)
+    if not sig then return nil end
+    local ok, c = pcall(sig.Connect, sig, fn)
+    if ok and c then
+        table.insert(State.connections, c)
+        return c
+    end
+    return nil
+end
+
+local function pushLog(msg, color)
+    local stamp = os.date("%H:%M:%S")
+    table.insert(State.logs, 1, {
+        text  = string.format("[%s] %s", stamp, tostring(msg)),
+        color = color or Color3.fromRGB(205, 215, 238),
+    })
+    while #State.logs > 40 do
+        table.remove(State.logs)
+    end
+end
+
+--// Item Classification & Signature (matches ReplicatedStorage.Shared.Auction 100%)
+local function rollStatsSig(s)
+    if type(s) ~= "table" then return "" end
+    local parts = {}
+    for k, v in pairs(s) do
+        table.insert(parts, tostring(k) .. "=" .. tostring(v))
+    end
+    table.sort(parts)
+    return table.concat(parts, ";")
+end
+
+local function makeReturnSig(kind, g)
+    if type(g) ~= "table" then return nil end
+    if kind == "stack" then
+        return "s:" .. tostring(g.t)
+    elseif kind == "pet" then
+        return string.format("p:%s:%d:%s", tostring(g.t), tonumber(g.st) or 0, tostring(g.sh or ""))
+    else
+        return string.format("g:%s:%d:%d", tostring(g.t), tonumber(g.r) or 0, tonumber(g.l) or 0)
+    end
+end
+
+local function makeExactSig(kind, g)
+    local base = makeReturnSig(kind, g)
+    if not base then return nil end
+    if kind == "stack" then return base end
+    return base .. ":" .. rollStatsSig(g.s)
+end
+
+local function rarityTierOf(entry)
+    -- Unified tier number for filtering: 8=Divine, 7=Secret, 6=Limited, 5=Mythic, 4=Legendary, 3=Epic, 2=Rare, 1=Other
+    if entry.category == "Gear" then
+        return tonumber(entry.g and entry.g.r) or 1
+    elseif entry.category == "Pet" then
+        if entry.ref.k == "pet" then
+            local r = tonumber(entry.petRarity) or 1
+            if r >= 6 then return 8 end -- Divine
+            if r == 5 then return 7 end -- Secret
+            if r == 4 then return 5 end -- Mythic
+            if r == 3 then return 4 end -- Legendary
+            if r == 2 then return 3 end -- Epic
+            return 2 -- Rare
+        end
+        return 5 -- Pet skin
+    elseif entry.category == "Hero" then
+        if entry.isDivine then return 8 end
+        if entry.isSecret then return 7 end
+        return 6 -- Fighter skin / limited unit
+    end
+    return 4
+end
+
+local function colorOfItem(g)
+    local kind = Auction.Kind(g)
+    if kind == "stack" then
+        local st = type(g.t) == "string" and Pets.Stack[g.t] or nil
+        if st and st.pskin then
+            local sk = Pets.Skins and Pets.Skins[st.pskin]
+            local sr = sk and Pets.SkinRarity and Pets.SkinRarity[sk.r]
+            return (sr and sr.color) or Color3.fromRGB(255, 208, 90)
+        end
+        return (st and st.color) or Color3.fromRGB(255, 208, 90)
+    elseif kind == "pet" then
+        local ok, rr = pcall(Pets.Rarity, g.t)
+        return (ok and rr and rr.color) or Color3.fromRGB(120, 200, 255)
+    else
+        local rr = Meta.GearRarities and Meta.GearRarities[tonumber(g.r) or 1]
+        return (rr and rr.color) or Color3.fromRGB(220, 225, 240)
+    end
+end
+
+local function scanSellableItems(d)
+    local list = {}
+    local byKey = {}
+    if type(d) ~= "table" then
+        return list, byKey
+    end
+
+    -- 1. Stacks (Hero units sc_*, Fighter skins fsk_*, Pet skins psk_*, Eggs, Keys, Bags, Vouchers)
+    for _, st in ipairs(Pets.Stacks or {}) do
+        local have = Pets.Eggs(d, st.key)
+        if have >= 1 then
+            local ref = { k = "stack", id = st.key, n = 1 }
+            local picked = Auction.Pick(d, ref)
+            if picked then
+                local category = "Item"
+                local badge = "ITEM"
+                local isSecret, isDivine = false, false
+                local subText = string.format("Bag Stack  |  Co: x%d", have)
+
+                if st.char then
+                    category = "Hero"
+                    badge = "HERO"
+                    isSecret = (Defs and type(Defs.IsSecret) == "function" and Defs.IsSecret(st.char)) or false
+                    isDivine = (Defs and type(Defs.IsDivine) == "function" and Defs.IsDivine(st.char)) or (st.char == "soulking")
+                    subText = string.format("%s HERO UNIT  |  Co: x%d", isDivine and "DIVINE" or (isSecret and "SECRET" or "UNIT"), have)
+                elseif st.fskin then
+                    category = "Hero"
+                    badge = "H-SKIN"
+                    subText = string.format("FIGHTER SKIN  |  Co: x%d", have)
+                elseif st.pskin then
+                    category = "Pet"
+                    badge = "P-SKIN"
+                    subText = string.format("PET SKIN  |  Co: x%d", have)
+                elseif st.voucher then
+                    category = "Item"
+                    badge = "VCH"
+                    subText = string.format("GAMEPASS VOUCHER  |  Co: x%d", have)
+                end
+
+                local qtyForPreview = Settings.stackQtyMax and math.min(have, MAX_QTY) or math.clamp(Settings.stackQty, 1, math.min(have, MAX_QTY))
+                local gSample = { k = "stack", t = st.key, n = qtyForPreview }
+                local fee = Auction.ListFee(gSample)
+                local uMin, uMax = Auction.UnitRange(gSample)
+
+                local entry = {
+                    key        = "s:" .. st.key,
+                    category   = category,
+                    badge      = badge,
+                    ref        = { k = "stack", id = st.key },
+                    g          = { k = "stack", t = st.key, n = 1 },
+                    have       = have,
+                    name       = string.upper(tostring(st.name or st.key)),
+                    subText    = subText,
+                    color      = colorOfItem(gSample),
+                    fee        = fee,
+                    unitMin    = uMin or MIN_START,
+                    unitMax    = uMax or MAX_PRICE,
+                    isSecret   = isSecret,
+                    isDivine   = isDivine,
+                    sortGroup  = (category == "Hero") and 1 or ((category == "Pet") and 3 or 4),
+                    sortScore  = (isDivine and 9000 or (isSecret and 8000 or 2000)) + have,
+                    returnSig  = makeReturnSig("stack", gSample),
+                }
+                entry.tier = rarityTierOf(entry)
+                table.insert(list, entry)
+                byKey[entry.key] = entry
+            end
+        end
+    end
+
+    -- 2. Sellable Pets (not equipped, not locked)
+    for id, pet in pairs(type(d.petBag) == "table" and d.petBag or {}) do
+        local ref = { k = "pet", id = id }
+        local picked = Auction.Pick(d, ref)
+        if picked then
+            local pdef = Pets.Def(picked.t)
+            local pr = pdef and (tonumber(pdef.rarity) or 1) or 1
+            local rInfo = Pets.Rarities and Pets.Rarities[pr]
+            local rName = rInfo and string.upper(rInfo.name) or "PET"
+            local stars = tonumber(picked.st) or 0
+            local shiny = picked.sh ~= nil
+            local gradeObj = Pets.Grade and Pets.Grade(picked.t, picked.s)
+            local gradeTxt = gradeObj and ("Grade " .. tostring(gradeObj.id)) or ""
+            local parts = { rName }
+            if stars > 0 then table.insert(parts, stars .. "★") end
+            if shiny then table.insert(parts, "SHINY") end
+            if gradeTxt ~= "" then table.insert(parts, gradeTxt) end
+
+            local fee = Auction.ListFee(picked)
+            local uMin, uMax = Auction.UnitRange(picked)
+
+            local entry = {
+                key        = "p:" .. id,
+                category   = "Pet",
+                badge      = "PET",
+                ref        = ref,
+                g          = picked,
+                have       = 1,
+                petRarity  = pr,
+                name       = string.upper(Auction.Name(picked)),
+                subText    = table.concat(parts, "  •  ") .. "  [" .. id .. "]",
+                color      = colorOfItem(picked),
+                fee        = fee,
+                unitMin    = uMin or MIN_START,
+                unitMax    = uMax or MAX_PRICE,
+                isSecret   = (pr == 5),
+                isDivine   = (pr >= 6),
+                sortGroup  = 2,
+                sortScore  = pr * 1000 + stars * 100 + (shiny and 50 or 0),
+                returnSig  = makeReturnSig("pet", picked),
+                exactSig   = makeExactSig("pet", picked),
+            }
+            entry.tier = rarityTierOf(entry)
+            table.insert(list, entry)
+            byKey[entry.key] = entry
+        end
+    end
+
+    -- 3. Sellable Gear (Mythic+ r>=5, not worn, not locked, not smithPending)
+    for id, gear in pairs(type(d.gear) == "table" and d.gear or {}) do
+        local ref = { k = "gear", id = id }
+        local picked = Auction.Pick(d, ref)
+        if picked then
+            local gr = tonumber(picked.r) or 5
+            local rInfo = Meta.GearRarities and Meta.GearRarities[gr]
+            local rName = rInfo and string.upper(rInfo.name) or ("R" .. gr)
+            local lv = tonumber(picked.l) or 0
+            local qual = (Equip and type(Equip.Quality) == "function") and math.floor(Equip.Quality(gear) * 100 + 0.5) or 0
+            local gradeObj = (Equip and type(Equip.Grade) == "function") and Equip.Grade(picked) or nil
+            local tierTxt = gradeObj and ("Tier " .. tostring(gradeObj.id)) or ""
+            local parts = { rName, "+" .. lv }
+            if tierTxt ~= "" then table.insert(parts, tierTxt .. " (" .. qual .. "%)") end
+
+            local fee = Auction.ListFee(picked)
+            local uMin, uMax = Auction.UnitRange(picked)
+
+            local entry = {
+                key        = "g:" .. id,
+                category   = "Gear",
+                badge      = "GEAR",
+                ref        = ref,
+                g          = picked,
+                have       = 1,
+                gearRarity = gr,
+                name       = string.upper(Auction.Name(picked)),
+                subText    = table.concat(parts, "  •  ") .. "  [" .. id .. "]",
+                color      = colorOfItem(picked),
+                fee        = fee,
+                unitMin    = uMin or MIN_START,
+                unitMax    = uMax or MAX_PRICE,
+                isSecret   = (gr == 7),
+                isDivine   = (gr >= 8),
+                sortGroup  = 3,
+                sortScore  = gr * 1000 + lv * 10 + qual,
+                returnSig  = makeReturnSig("gear", picked),
+                exactSig   = makeExactSig("gear", picked),
+            }
+            entry.tier = rarityTierOf(entry)
+            table.insert(list, entry)
+            byKey[entry.key] = entry
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.tier ~= b.tier then return a.tier > b.tier end
+        if a.sortGroup ~= b.sortGroup then return a.sortGroup < b.sortGroup end
+        if a.sortScore ~= b.sortScore then return a.sortScore > b.sortScore end
+        return a.key < b.key
+    end)
+
+    return list, byKey
+end
+
+local function itemMatchesTab(entry, tab)
+    if tab == "All" then return true end
+    return entry.category == tab
+end
+
+local function itemMatchesFilter(entry)
+    if State.rarityFilter == "DIVINE" and entry.tier < 8 then return false end
+    if State.rarityFilter == "SECRET" and entry.tier < 7 then return false end
+    if State.rarityFilter == "MYTHIC" and entry.tier < 5 then return false end
+    if State.searchText ~= "" then
+        local q = string.lower(State.searchText)
+        if not string.find(string.lower(entry.name), q, 1, true)
+            and not string.find(string.lower(entry.subText), q, 1, true) then
+            return false
+        end
+    end
+    return true
+end
+
+local function isItemSelected(entry)
+    if State.selectAll.All then return true end
+    if State.selectAll[entry.category] then return true end
+    if State.selectedKeys[entry.key] then return true end
+    return false
+end
+
+local function getEffectiveQty(entry)
+    if entry.ref.k ~= "stack" then return 1 end
+    local maxAvail = math.min(entry.have or 1, MAX_QTY)
+    if Settings.stackQtyMax then
+        return math.max(1, maxAvail)
+    end
+    return math.clamp(math.floor(tonumber(Settings.stackQty) or 1), 1, math.max(1, maxAvail))
+end
+
+local function buildListingItem(entry)
+    if entry.ref.k == "stack" then
+        return { k = "stack", t = entry.ref.id, n = getEffectiveQty(entry) }
+    end
+    return entry.g
+end
+
+local function getEffectivePrices(entry)
+    local item = buildListingItem(entry)
+    local sp = Settings.useSuggestedMin and (entry.unitMin or MIN_START) or (tonumber(Settings.startPrice) or MIN_START)
+    sp = math.clamp(math.floor(sp), MIN_START, MAX_PRICE)
+    local bo = Settings.buyNowPrice
+    if bo ~= nil then
+        bo = math.floor(tonumber(bo) or 0)
+        if bo <= 0 then bo = nil end
+    end
+    return sp, bo, item
+end
+
+local function getSelectedQueue()
+    local q = {}
+    for _, entry in ipairs(State.items) do
+        if isItemSelected(entry) then
+            table.insert(q, entry)
+        end
+    end
+    return q
+end
+
+--// Rejoin Auto-Exec Bootstrapper + Config Save/Load
+local function buildTeleportLoader()
+    return table.concat({
+        "task.spawn(function()",
+        "    if not game:IsLoaded() then game.Loaded:Wait() end",
+        "    local Players = game:GetService('Players')",
+        "    local lp = Players.LocalPlayer",
+        "    while not lp do task.wait(0.1); lp = Players.LocalPlayer end",
+        "    local cfgPath = '" .. DATA_DIR .. "/config_' .. tostring(lp.UserId) .. '.json'",
+        "    if not (isfile and readfile and isfile(cfgPath)) then return end",
+        "    local ok, raw = pcall(readfile, cfgPath)",
+        "    if not ok or type(raw) ~= 'string' then return end",
+        "    local okJ, cfg = pcall(function() return game:GetService('HttpService'):JSONDecode(raw) end)",
+        "    if not okJ or type(cfg) ~= 'table' or cfg.autoRunning ~= true then return end",
+        "    if not isfile('" .. SCRIPT_PATH .. "') then return end",
+        "    local fn, err = loadstring(readfile('" .. SCRIPT_PATH .. "'))",
+        "    if fn then fn() else warn('[CatHub AutoAuction] AutoExec error:', err) end",
+        "end)",
+    }, "\n")
+end
+
+local function writeSelfScriptToWorkspace()
+    if not HAS_FS then return false, "Executor khong ho tro writefile" end
+    if type(_SELF_BODY) ~= "string" or type(_BOOT_TAIL) ~= "string" then
+        return false, "Thieu source bootstrap"
+    end
+    ensureDir()
+    local openLong  = "[" .. "===" .. "["
+    local closeLong = "]" .. "===" .. "]"
+    local openBoot  = "[" .. "==" .. "["
+    local closeBoot = "]" .. "==" .. "]"
+    local fullSrc = "local _CATHUB_AUCTION_SRC = " .. openLong .. "\n"
+        .. _SELF_BODY
+        .. "\n" .. closeLong .. "\nlocal _CATHUB_BOOT_TAIL = " .. openBoot .. "\n"
+        .. _BOOT_TAIL
+        .. "\n" .. closeBoot .. "\n"
+        .. _BOOT_TAIL
+    local ok, err = pcall(writefile, SCRIPT_PATH, fullSrc)
+    return ok, err
+end
+
+local function armTeleportQueueOnce()
+    if State.qotArmed then return true end
+    if not QOT_FN then return false end
+    local ok = pcall(QOT_FN, buildTeleportLoader())
+    if ok then
+        State.qotArmed = true
+    end
+    return ok
+end
+
+local function saveConfigToDisk()
+    if not HAS_FS then
+        pushLog("Executor khong ho tro writefile/readfile — khong the luu!", Color3.fromRGB(255, 100, 100))
+        return false, "No FS API"
+    end
+    ensureDir()
+
+    -- Collect selected keys array
+    local selArr = {}
+    for k, v in pairs(State.selectedKeys) do
+        if v == true then table.insert(selArr, k) end
+    end
+    table.sort(selArr)
+
+    -- Exact rule: autoRunning on disk mirrors live State.running AT SAVE TIME!
+    -- Only when user presses STOP and THEN presses SAVE does autoRunning become false.
+    local payload = {
+        version          = 1,
+        placeId          = game.PlaceId,
+        userId           = LP.UserId,
+        savedAt          = os.time(),
+        autoRunning      = (State.running == true),
+        startPrice       = Settings.startPrice,
+        buyNowPrice      = Settings.buyNowPrice,
+        hours            = Settings.hours,
+        stackQty         = Settings.stackQty,
+        stackQtyMax      = Settings.stackQtyMax,
+        useSuggestedMin  = Settings.useSuggestedMin,
+        autoClaimMail    = Settings.autoClaimMail,
+        autoRelistUnsold = Settings.autoRelistUnsold,
+        autoAntiAfk      = Settings.autoAntiAfk,
+        reserveGems      = Settings.reserveGems,
+        checkInterval    = Settings.checkInterval,
+        selectAll        = {
+            All  = State.selectAll.All == true,
+            Pet  = State.selectAll.Pet == true,
+            Hero = State.selectAll.Hero == true,
+            Gear = State.selectAll.Gear == true,
+        },
+        selectedKeys     = selArr,
+        relistSigs       = State.relistSigs,
+    }
+
+    local okEnc, jsonStr = pcall(HttpService.JSONEncode, HttpService, payload)
+    if not okEnc then
+        pushLog("Loi encode JSON: " .. tostring(jsonStr), Color3.fromRGB(255, 100, 100))
+        return false, jsonStr
+    end
+
+    local okW, errW = pcall(writefile, CONFIG_PATH, jsonStr)
+    if not okW then
+        pushLog("Loi ghi config: " .. tostring(errW), Color3.fromRGB(255, 100, 100))
+        return false, errW
+    end
+
+    State.savedAutoRunning = (State.running == true)
+
+    -- Always keep workspace script up to date when saving with Auto ON
+    if State.savedAutoRunning then
+        local okS, errS = writeSelfScriptToWorkspace()
+        local okQ = armTeleportQueueOnce()
+        if okS and okQ then
+            pushLog("Da SAVE [AUTO: BAT] — Rejoin se tu exc & dau gia tiep!", Color3.fromRGB(80, 245, 165))
+        elseif okS then
+            pushLog("Da SAVE [AUTO: BAT] — Luu script ok (queue_on_teleport khong ho tro)", Color3.fromRGB(255, 205, 85))
+        else
+            pushLog("Da SAVE config [AUTO: BAT] nhung loi ghi script: " .. tostring(errS), Color3.fromRGB(255, 160, 85))
+        end
+    else
+        pushLog("Da SAVE [AUTO: DUNG] — Da huy tu chay khi Rejoin!", Color3.fromRGB(165, 200, 255))
+    end
+
+    return true
+end
+
+local function loadConfigFromDisk()
+    if not (HAS_FS and isfile(CONFIG_PATH)) then return false end
+    local okR, raw = pcall(readfile, CONFIG_PATH)
+    if not okR or type(raw) ~= "string" then return false end
+    local okD, cfg = pcall(HttpService.JSONDecode, HttpService, raw)
+    if not okD or type(cfg) ~= "table" then return false end
+
+    if tonumber(cfg.startPrice) then
+        Settings.startPrice = math.clamp(math.floor(tonumber(cfg.startPrice)), MIN_START, MAX_PRICE)
+    end
+    if cfg.buyNowPrice ~= nil and tonumber(cfg.buyNowPrice) and tonumber(cfg.buyNowPrice) > 0 then
+        Settings.buyNowPrice = math.clamp(math.floor(tonumber(cfg.buyNowPrice)), 1, MAX_PRICE)
+    else
+        Settings.buyNowPrice = nil
+    end
+    if tonumber(cfg.hours) and table.find(HOURS_LIST, tonumber(cfg.hours)) then
+        Settings.hours = tonumber(cfg.hours)
+    end
+    if tonumber(cfg.stackQty) then
+        Settings.stackQty = math.clamp(math.floor(tonumber(cfg.stackQty)), 1, MAX_QTY)
+    end
+    if type(cfg.stackQtyMax) == "boolean" then Settings.stackQtyMax = cfg.stackQtyMax end
+    if type(cfg.useSuggestedMin) == "boolean" then Settings.useSuggestedMin = cfg.useSuggestedMin end
+    if type(cfg.autoClaimMail) == "boolean" then Settings.autoClaimMail = cfg.autoClaimMail end
+    if type(cfg.autoRelistUnsold) == "boolean" then Settings.autoRelistUnsold = cfg.autoRelistUnsold end
+    if type(cfg.autoAntiAfk) == "boolean" then Settings.autoAntiAfk = cfg.autoAntiAfk end
+    if tonumber(cfg.reserveGems) then
+        Settings.reserveGems = math.max(0, math.floor(tonumber(cfg.reserveGems)))
+    end
+    if tonumber(cfg.checkInterval) then
+        Settings.checkInterval = math.clamp(math.floor(tonumber(cfg.checkInterval)), 3, 60)
+    end
+
+    if type(cfg.selectAll) == "table" then
+        State.selectAll.All  = (cfg.selectAll.All == true)
+        State.selectAll.Pet  = (cfg.selectAll.Pet == true)
+        State.selectAll.Hero = (cfg.selectAll.Hero == true)
+        State.selectAll.Gear = (cfg.selectAll.Gear == true)
+    end
+
+    table.clear(State.selectedKeys)
+    if type(cfg.selectedKeys) == "table" then
+        for _, k in ipairs(cfg.selectedKeys) do
+            if type(k) == "string" then
+                State.selectedKeys[k] = true
+            end
+        end
+    end
+
+    table.clear(State.relistSigs)
+    if type(cfg.relistSigs) == "table" then
+        for sig, cnt in pairs(cfg.relistSigs) do
+            if type(sig) == "string" and tonumber(cnt) and tonumber(cnt) > 0 then
+                State.relistSigs[sig] = math.floor(tonumber(cnt))
+            end
+        end
+    end
+
+    State.savedAutoRunning = (cfg.autoRunning == true)
+    if State.savedAutoRunning then
+        State.running = true
+        -- Keep self script fresh & re-arm teleport queue for subsequent rejoins
+        writeSelfScriptToWorkspace()
+        armTeleportQueueOnce()
+        pushLog("Da tai config da luu -> TU DONG CHAY LAI AUTO DAU GIA!", Color3.fromRGB(80, 245, 165))
+    else
+        State.running = false
+        pushLog("Da tai config da luu (Auto: DUNG).", Color3.fromRGB(165, 200, 255))
+    end
+
+    return true
+end
+
+--// Auction Engine Helpers
+local function invokeAuction(...)
+    local ok, res = pcall(RF_Auction.InvokeServer, RF_Auction, ...)
+    if ok and type(res) == "table" then
+        return res
+    end
+    return nil
+end
+
+local function getRawActiveCount(d)
+    if type(d) ~= "table" or type(d.ah) ~= "table" or type(d.ah.out) ~= "table" then
+        return 0
+    end
+    local n = 0
+    for _ in pairs(d.ah.out) do
+        n += 1
+    end
+    return n
+end
+
+local function getActiveListings(d)
+    local out = {}
+    if type(d) ~= "table" or type(d.ah) ~= "table" or type(d.ah.out) ~= "table" then
+        return out
+    end
+    for id, o in pairs(d.ah.out) do
+        if type(o) == "table" then
+            table.insert(out, { id = id, o = o })
+        end
+    end
+    table.sort(out, function(a, b) return (a.o.at or 0) < (b.o.at or 0) end)
+    return out
+end
+
+local function refreshGlobalTotal(force)
+    local nowClk = os.clock()
+    if not force and (nowClk - State.lastBrowseAt < 10) then
+        return State.globalTotal
+    end
+    State.lastBrowseAt = nowClk
+    local res = invokeAuction("browse", { cat = "all", sort = "end", page = 1, q = "", buy = false })
+    if res and res.ok and tonumber(res.total) then
+        State.globalTotal = math.floor(tonumber(res.total))
+    end
+    return State.globalTotal
+end
+
+local function migrateRolledBackSelection(oldKey, exactSig, returnSig)
+    if not oldKey or State.itemsByKey[oldKey] then return nil end
+    -- Server rollback via Auction.Put allocates a new bag ID (e.g. p59 -> p88).
+    -- Match exact stats roll first, then fallback to template returnSig.
+    local matched = nil
+    if exactSig then
+        for _, entry in ipairs(State.items) do
+            if entry.ref.k ~= "stack" and entry.exactSig == exactSig and not State.selectedKeys[entry.key] then
+                matched = entry
+                break
+            end
+        end
+    end
+    if not matched and returnSig then
+        for _, entry in ipairs(State.items) do
+            if entry.ref.k ~= "stack" and entry.returnSig == returnSig and not State.selectedKeys[entry.key] then
+                matched = entry
+                break
+            end
+        end
+    end
+    if matched then
+        State.selectedKeys[oldKey] = nil
+        State.selectedKeys[matched.key] = true
+        return matched
+    end
+    return nil
+end
+
+local function getCooldownLeft(d)
+    if type(d) ~= "table" or type(d.ah) ~= "table" then return 0 end
+    local cd = tonumber(d.ah.cd) or 0
+    return math.max(0, cd - serverNow())
+end
+
+local function refreshInventoryAndRelist(d)
+    local newItems, newByKey = scanSellableItems(d)
+
+    -- Match returned unsold items by signature if autoRelistUnsold is ON
+    if Settings.autoRelistUnsold and next(State.relistSigs) ~= nil then
+        for _, entry in ipairs(newItems) do
+            local sig = entry.returnSig
+            if sig and State.relistSigs[sig] and State.relistSigs[sig] > 0 and not State.selectedKeys[entry.key] then
+                -- Only claim new bag items (stacks already have stable keys)
+                if entry.ref.k ~= "stack" then
+                    State.selectedKeys[entry.key] = true
+                    State.relistSigs[sig] -= 1
+                    if State.relistSigs[sig] <= 0 then State.relistSigs[sig] = nil end
+                    pushLog("Tu chon lai item tra ve: " .. entry.name, Color3.fromRGB(120, 225, 255))
+                end
+            end
+        end
+    end
+
+    State.items = newItems
+    State.itemsByKey = newByKey
+end
+
+local function doClaimAllMail(silent)
+    local d = getData()
+    if not d or not MailMod then return false end
+    local list = MailMod.List(d)
+    if #list == 0 then
+        if not silent then
+            pushLog("Mail dang trong (0 thu).", Color3.fromRGB(170, 180, 205))
+        end
+        return false
+    end
+
+    -- Remember unsold returned items before claiming so Auto Re-list can re-pick them
+    if Settings.autoRelistUnsold then
+        for _, m in ipairs(list) do
+            if m.k == "back" and type(m.g) == "table" then
+                local kind = Auction.Kind(m.g)
+                if kind ~= "stack" then
+                    local sig = makeReturnSig(kind, m.g)
+                    if sig then
+                        State.relistSigs[sig] = (State.relistSigs[sig] or 0) + 1
+                    end
+                end
+            end
+        end
+    end
+
+    State.lastClaimAt = os.clock()
+    local res = invokeAuction("claim", "all")
+    if res and res.ok then
+        local n = tonumber(res.n) or #list
+        local g = tonumber(res.gems) or 0
+        State.claimedCount += n
+        pushLog(string.format("Da nhan %d thu Mail (+%s Gems)", n, fmtShort(g)), Color3.fromRGB(95, 245, 165))
+        return true
+    elseif res and res.msg and not silent then
+        pushLog("Claim Mail loi: " .. tostring(res.msg), Color3.fromRGB(255, 120, 120))
+    end
+    return false
+end
+
+local function stepAutoAuction()
+    if not State.running or State.busy then return end
+    local d = getData()
+    if not d then
+        State.statusLine = "Dang cho du lieu game..."
+        return
+    end
+
+    -- 1. Region & Level gate (exact game rules)
+    if d.tradeOk == false then
+        State.statusLine = "Khu vuc bi chan Auction House!"
+        return
+    end
+    if not Auction.LevelOk(d, LP.UserId) then
+        State.statusLine = string.format("Can Player Lv %d+ (hien tai Lv %d)", Auction.MinLevel or 50, tonumber(d.level) or 1)
+        return
+    end
+
+    refreshInventoryAndRelist(d)
+
+    local nowClk = os.clock()
+    local mailCnt = MailMod and MailMod.Count(d) or 0
+    local active = getActiveListings(d)
+    local rawActiveCnt = getRawActiveCount(d)
+    local maxSlots = Auction.Slots(d)
+    local cdLeft = getCooldownLeft(d)
+
+    -- 2. Auto Claim Mail (always claim before listing if mail >= 1 and interval elapsed, or urgently if >= Mail.Max)
+    if Settings.autoClaimMail and mailCnt > 0 and (mailCnt >= (MailMod.Max or 30) or (nowClk - State.lastClaimAt >= 12)) then
+        State.busy = true
+        doClaimAllMail(true)
+        State.busy = false
+        task.wait(0.35)
+        d = getData() or d
+        refreshInventoryAndRelist(d)
+        mailCnt = MailMod and MailMod.Count(d) or 0
+        active = getActiveListings(d)
+        rawActiveCnt = getRawActiveCount(d)
+        cdLeft = getCooldownLeft(d)
+    end
+
+    if mailCnt >= (MailMod.Max or 30) then
+        State.statusLine = "Mail day (" .. mailCnt .. "/30) — can nhan Mail truoc khi list!"
+        return
+    end
+
+    -- 3. Poll "mine" periodically (respects Auction.MineGap = 10s) to trigger settlement on ended/pending auctions
+    local needsMine = (nowClk < State.pendingListUntil and (nowClk - State.lastListAt >= 4))
+    if rawActiveCnt > 0 then
+        local srvNow = serverNow()
+        for _, a in ipairs(active) do
+            if (tonumber(a.o.exp) or 0) <= srvNow + 5 or a.o.st ~= "open" then
+                needsMine = true
+                break
+            end
+        end
+    end
+    if (needsMine and (nowClk - State.lastMineAt >= 12)) or (nowClk - State.lastMineAt >= 45) then
+        State.lastMineAt = nowClk
+        invokeAuction("mine")
+        task.wait(0.25)
+        d = getData() or d
+        active = getActiveListings(d)
+        rawActiveCnt = getRawActiveCount(d)
+        cdLeft = getCooldownLeft(d)
+    end
+
+    -- 4. STRICT personal slot check (count ALL entries in d.ah.out, including "new"/pending)
+    -- NEVER list another item and NEVER auto-cancel while our slot is occupied!
+    if rawActiveCnt >= maxSlots then
+        State.pendingListUntil = 0
+        State.retryAfter = 0
+        State.retryReason = nil
+        State.fullStreak = 0
+        local first = active[1]
+        if first and type(first.o.g) == "table" then
+            local left = math.max(0, (tonumber(first.o.exp) or 0) - serverNow())
+            local itemName = Auction.Name(first.o.g)
+            local stTxt = (first.o.st ~= "open") and "Dang xac nhan..." or (left > 0 and fmtTimeLeft(left) or "Settling...")
+            State.statusLine = string.format("Dang ban: %s (%s) — cho ban xong...", itemName, stTxt)
+        else
+            State.statusLine = string.format("Slot dang ban (%d/%d) — cho phien hien tai ket thuc...", rawActiveCnt, maxSlots)
+        end
+        return
+    end
+
+    -- 4b. Grace wait right after a successful/pending list until server syncs d.ah.out
+    if nowClk < State.pendingListUntil then
+        State.statusLine = string.format("Dang cho server xac nhan phien vua dat (%ds)...", math.ceil(State.pendingListUntil - nowClk))
+        return
+    end
+
+    -- 5. Check 15-minute personal cooldown (after previous auction sold/expired)
+    if cdLeft > 0 then
+        State.statusLine = "Dang cho Cooldown dau gia: " .. fmtTimeLeft(cdLeft)
+        return
+    end
+
+    -- 5b. Calm backoff when global Auction House server (2,000 cap across 50 shards) returned "full"
+    if nowClk < State.retryAfter then
+        local leftSec = math.max(1, math.ceil(State.retryAfter - nowClk))
+        State.statusLine = string.format("%s — tu thu lai sau %ds (khong mat phi)", State.retryReason or "AH server dang day", leftSec)
+        return
+    end
+
+    -- 6. Respect minimum gap between list calls (Auction.ListGap = 2s)
+    if nowClk - State.lastListAt < 3.5 then
+        return
+    end
+
+    -- 7. Pick next eligible item from user selection
+    local queue = getSelectedQueue()
+    if #queue == 0 then
+        State.statusLine = "Khong con item nao duoc chon trong tui — dang cho..."
+        return
+    end
+
+    local gems = tonumber(d.gems) or 0
+    local chosen, chosenSp, chosenBo, chosenItem, chosenFee = nil, nil, nil, nil, nil
+    local lastSkipReason = nil
+
+    for _, entry in ipairs(queue) do
+        local qty = getEffectiveQty(entry)
+        local ref = { k = entry.ref.k, id = entry.ref.id, n = qty }
+        local pick, pickErr = Auction.Pick(d, ref)
+        if not pick then
+            lastSkipReason = entry.name .. ": " .. tostring(pickErr or "khong the list")
+        else
+            local sp, bo, itemObj = getEffectivePrices(entry)
+            local validSp, spErr = Auction.Start(itemObj, sp)
+            if not validSp then
+                lastSkipReason = "Gia khoi diem loi: " .. tostring(spErr)
+            else
+                local validBo, boErr = Auction.BuyNow(validSp, bo)
+                if validBo == nil then
+                    lastSkipReason = "Gia Buy Now loi: " .. tostring(boErr)
+                else
+                    local fee = Auction.Fee(validSp, itemObj)
+                    if gems - fee < Settings.reserveGems then
+                        lastSkipReason = string.format("Khong du Gems cho phi %s (co %s, giu %s)", fmtShort(fee), fmtShort(gems), fmtShort(Settings.reserveGems))
+                    elseif gems < fee then
+                        lastSkipReason = string.format("Thieu phi list %s Gems", fmtShort(fee))
+                    else
+                        chosen = entry
+                        chosenSp = validSp
+                        chosenBo = validBo or nil
+                        chosenItem = itemObj
+                        chosenFee = fee
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    if not chosen then
+        State.statusLine = lastSkipReason or "Chua tim thay item hop le de list"
+        return
+    end
+
+    -- 8. Execute "list" remote (exact schema from Client.AuctionUI line 1007)
+    State.busy = true
+    State.lastListAt = os.clock()
+    local wasExplicitSelected = (State.selectedKeys[chosen.key] == true)
+    local savedExactSig = chosen.exactSig
+    local savedReturnSig = chosen.returnSig
+    local qty = getEffectiveQty(chosen)
+    local refPayload = {
+        k  = chosen.ref.k,
+        id = chosen.ref.id,
+        n  = qty,
+    }
+    local optPayload = {
+        p = chosenSp,
+        h = Settings.hours,
+        b = chosenBo, -- nil when no Buy Now
+    }
+
+    local res = invokeAuction("list", refPayload, optPayload)
+    State.busy = false
+
+    if res and res.ok then
+        State.listedCount += 1
+        State.fullStreak = 0
+        State.retryAfter = 0
+        State.retryReason = nil
+        -- Lock listing attempts while server commits & syncs d.ah.out (prevents double-list race)
+        State.pendingListUntil = os.clock() + 18
+        local paidFee = tonumber(res.fee) or chosenFee or 0
+        if chosen.ref.k ~= "stack" then
+            State.selectedKeys[chosen.key] = nil
+        end
+        local boTxt = chosenBo and (" | BuyNow " .. fmtShort(chosenBo)) or ""
+        local qtyTxt = (chosen.ref.k == "stack" and qty > 1) and (" x" .. qty) or ""
+        local msg = string.format("DA LIST: %s%s | Gia %s%s | %s | Phi -%s",
+            chosen.name, qtyTxt, fmtShort(chosenSp), boTxt, Auction.HoursText(Settings.hours), fmtShort(paidFee))
+        State.statusLine = msg
+        pushLog(msg, Color3.fromRGB(255, 218, 95))
+    else
+        local errMsg = tostring((res and res.msg) or "Khong co phan hoi tu server")
+        local errLow = string.lower(errMsg)
+
+        -- Server rollback (e.g. global shard full) puts Pet/Gear back into bag with a NEW ID!
+        -- Wait briefly for Data sync and preserve the user's selection on the new bag ID.
+        if chosen.ref.k ~= "stack" and wasExplicitSelected then
+            task.wait(0.35)
+            local dAfter = getData()
+            if dAfter then
+                refreshInventoryAndRelist(dAfter)
+                local migrated = migrateRolledBackSelection(chosen.key, savedExactSig, savedReturnSig)
+                if migrated then
+                    pushLog("Server tra " .. chosen.name .. " ve tui (ID moi " .. migrated.ref.id .. ") — da giu nguyen chon!", Color3.fromRGB(120, 225, 255))
+                end
+            end
+        end
+
+        if string.find(errLow, "full", 1, true) then
+            -- Global Auction House shard (40/40) or 2,000 global cap is full — NOT our personal 1/1 slot!
+            State.fullStreak += 1
+            local gTotal = refreshGlobalTotal(true)
+            local gCap = tonumber(Auction.Cap) or 2000
+            local waitSec
+            if gTotal and gTotal >= gCap - 10 then
+                waitSec = 25
+            else
+                waitSec = math.min(25, 10 + (State.fullStreak - 1) * 5)
+            end
+            State.retryAfter = os.clock() + waitSec
+            State.retryReason = gTotal
+                and string.format("AH server day (%s/%s)", fmtCommas(gTotal), fmtCommas(gCap))
+                or "AH server toan game dang day"
+            local logMsg = string.format("%s — server tu hoan tra %s (khong mat phi), thu lai sau %ds",
+                State.retryReason, chosen.name, waitSec)
+            State.statusLine = string.format("%s — tu thu lai sau %ds (khong mat phi)", State.retryReason, waitSec)
+            pushLog(logMsg, Color3.fromRGB(255, 185, 75))
+        elseif string.find(errLow, "slot", 1, true) or string.find(errLow, "already", 1, true) then
+            -- Personal slot is actually occupied — sync "mine" and lock until slot clears
+            State.pendingListUntil = os.clock() + 12
+            State.lastMineAt = os.clock()
+            invokeAuction("mine")
+            State.statusLine = "Slot cua ban dang co phien dau gia — dang dong bo..."
+            pushLog("Slot dang ban (" .. errMsg .. ") — dang dong bo lai slot!", Color3.fromRGB(255, 195, 85))
+        else
+            State.retryAfter = os.clock() + 8
+            State.retryReason = "Loi list: " .. errMsg
+            State.statusLine = "List that bai: " .. errMsg
+            pushLog("List loi [" .. chosen.name .. "]: " .. errMsg, Color3.fromRGB(255, 105, 105))
+        end
+    end
+end
+
+--====================================================================
+--  CAT HUB AUTO AUCTION UI  (5 TABS: All / Pet / Hero / Gear / Setting)
+--====================================================================
+local COLORS = {
+    bg          = Color3.fromRGB(12, 15, 24),
+    panel       = Color3.fromRGB(18, 22, 35),
+    panelAlt    = Color3.fromRGB(23, 28, 44),
+    inputBg     = Color3.fromRGB(14, 17, 28),
+    stroke      = Color3.fromRGB(48, 56, 86),
+    accent      = Color3.fromRGB(152, 96, 255),
+    gold        = Color3.fromRGB(255, 212, 82),
+    cyan        = Color3.fromRGB(98, 228, 255),
+    green       = Color3.fromRGB(56, 198, 128),
+    greenDark   = Color3.fromRGB(26, 98, 66),
+    red         = Color3.fromRGB(235, 82, 96),
+    redDark     = Color3.fromRGB(115, 34, 46),
+    orange      = Color3.fromRGB(245, 165, 65),
+    pink        = Color3.fromRGB(245, 110, 195),
+    text        = Color3.fromRGB(238, 242, 255),
+    textDim     = Color3.fromRGB(148, 160, 192),
+}
+
+local BADGE_COLORS = {
+    HERO     = Color3.fromRGB(255, 196, 62),
+    ["H-SKIN"] = Color3.fromRGB(205, 145, 255),
+    PET      = Color3.fromRGB(76, 225, 168),
+    ["P-SKIN"] = Color3.fromRGB(110, 210, 255),
+    GEAR     = Color3.fromRGB(255, 105, 145),
+    VCH      = Color3.fromRGB(255, 180, 75),
+    ITEM     = Color3.fromRGB(125, 170, 255),
+}
+
+local TABS = { "All", "Pet", "Hero", "Gear", "Setting" }
+local RARITY_FILTERS = { "ALL", "DIVINE", "SECRET", "MYTHIC" }
+
+local refreshUI -- forward declaration
+
+local function mkCorner(parent, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = parent
+    return c
+end
+
+local function mkStroke(parent, color, thickness, transparency)
+    local s = Instance.new("UIStroke")
+    s.Color = color or COLORS.stroke
+    s.Thickness = thickness or 1.2
+    s.Transparency = transparency or 0
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+local function mkBtn(parent, props, onClick)
+    local b = Instance.new("TextButton")
+    b.AutoButtonColor = true
+    b.BorderSizePixel = 0
+    b.Font = props.Font or Enum.Font.GothamBold
+    b.TextSize = props.TextSize or 12
+    b.TextColor3 = props.TextColor3 or COLORS.text
+    b.BackgroundColor3 = props.BackgroundColor3 or COLORS.panelAlt
+    b.Text = props.Text or ""
+    b.Size = props.Size or UDim2.fromOffset(80, 28)
+    b.Position = props.Position or UDim2.new()
+    b.ZIndex = props.ZIndex or 14
+    if props.Name then b.Name = props.Name end
+    if props.LayoutOrder then b.LayoutOrder = props.LayoutOrder end
+    b.Parent = parent
+    mkCorner(b, props.Radius or 6)
+    if props.StrokeColor then
+        mkStroke(b, props.StrokeColor, props.StrokeThickness or 1.1)
+    end
+    if onClick then
+        addConn(b.Activated, onClick)
+    end
+    return b
+end
+
+local function mkLbl(parent, props)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Font = props.Font or Enum.Font.GothamSemibold
+    l.TextSize = props.TextSize or 12
+    l.TextColor3 = props.TextColor3 or COLORS.text
+    l.TextXAlignment = props.Align or Enum.TextXAlignment.Left
+    l.TextYAlignment = props.VAlign or Enum.TextYAlignment.Center
+    l.TextWrapped = props.Wrap == true
+    l.TextTruncate = props.Truncate or Enum.TextTruncate.AtEnd
+    l.Text = props.Text or ""
+    l.Size = props.Size or UDim2.fromOffset(100, 20)
+    l.Position = props.Position or UDim2.new()
+    l.ZIndex = props.ZIndex or 13
+    if props.Name then l.Name = props.Name end
+    l.Parent = parent
+    return l
+end
+
+local function buildGui()
+    ensureHighIdentity()
+    local root = (type(gethui) == "function" and gethui()) or CoreGui
+    local old = root:FindFirstChild("CatHub_AnimePixel_AutoAuction")
+    if old then old:Destroy() end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "CatHub_AnimePixel_AutoAuction"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.DisplayOrder = 1005
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = root
+
+    -- Main Window (660 x 476 with auto UIScale so footer is ALWAYS visible even on 800x600 / multi-instance!)
+    local main = Instance.new("Frame")
+    main.Name = "MainFrame"
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Size = UDim2.fromOffset(660, 476)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    main.BackgroundColor3 = COLORS.bg
+    main.BorderSizePixel = 0
+    main.ZIndex = 10
+    main.Parent = sg
+    mkCorner(main, 12)
+    mkStroke(main, COLORS.accent, 1.6, 0.2)
+
+    local uiScale = Instance.new("UIScale")
+    uiScale.Name = "AutoScale"
+    uiScale.Scale = 1
+    uiScale.Parent = main
+
+    local function updateResponsiveScale()
+        local cam = workspace.CurrentCamera
+        if not cam then return end
+        local vp = cam.ViewportSize
+        if vp.X <= 0 or vp.Y <= 0 then return end
+        local s = math.min(1, (vp.X - 24) / 660, (vp.Y - 36) / 476)
+        uiScale.Scale = math.clamp(s, 0.55, 1)
+    end
+    updateResponsiveScale()
+    if workspace.CurrentCamera then
+        addConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), updateResponsiveScale)
+    end
+
+    -- Minimized floating pill
+    local miniBtn = mkBtn(sg, {
+        Name = "MiniButton",
+        Size = UDim2.fromOffset(210, 34),
+        Position = UDim2.new(0, 16, 0, 58),
+        BackgroundColor3 = COLORS.panel,
+        Text = "CAT HUB  |  AUTO AUCTION",
+        TextSize = 12,
+        TextColor3 = COLORS.gold,
+        Radius = 8,
+        StrokeColor = COLORS.accent,
+        StrokeThickness = 1.4,
+        ZIndex = 30,
+    }, function()
+        State.minimized = false
+        main.Visible = true
+        State.ui.miniBtn.Visible = false
+        if refreshUI then refreshUI(true) end
+    end)
+    miniBtn.Visible = false
+
+    -- Header (0..42)
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 42)
+    header.BackgroundColor3 = COLORS.panel
+    header.BorderSizePixel = 0
+    header.ZIndex = 11
+    header.Parent = main
+    mkCorner(header, 12)
+
+    local headerFix = Instance.new("Frame")
+    headerFix.Size = UDim2.new(1, 0, 0, 12)
+    headerFix.Position = UDim2.new(0, 0, 1, -12)
+    headerFix.BackgroundColor3 = COLORS.panel
+    headerFix.BorderSizePixel = 0
+    headerFix.ZIndex = 11
+    headerFix.Parent = header
+
+    mkLbl(header, {
+        Name = "Title",
+        Text = "CAT HUB  //  AUTO DAU GIA  (ANIME PIXEL)",
+        Font = Enum.Font.GothamBlack,
+        TextSize = 14,
+        TextColor3 = COLORS.gold,
+        Size = UDim2.fromOffset(368, 19),
+        Position = UDim2.fromOffset(14, 4),
+        ZIndex = 12,
+    })
+
+    local lblHeaderSub = mkLbl(header, {
+        Name = "Sub",
+        Text = "Acc: " .. LP.Name .. "  |  Dang tai...",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(368, 15),
+        Position = UDim2.fromOffset(14, 23),
+        ZIndex = 12,
+    })
+
+    local lblRejoinPill = mkLbl(header, {
+        Name = "RejoinBadge",
+        Text = "REJOIN: TAT",
+        Font = Enum.Font.GothamBold,
+        TextSize = 10,
+        TextColor3 = COLORS.textDim,
+        Align = Enum.TextXAlignment.Right,
+        Size = UDim2.fromOffset(170, 16),
+        Position = UDim2.new(1, -272, 0, 13),
+        ZIndex = 12,
+    })
+
+    mkBtn(header, {
+        Name = "BtnHide",
+        Text = "AN",
+        Size = UDim2.fromOffset(42, 24),
+        Position = UDim2.new(1, -94, 0, 9),
+        BackgroundColor3 = Color3.fromRGB(38, 44, 68),
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        State.minimized = true
+        main.Visible = false
+        miniBtn.Visible = true
+    end)
+
+    mkBtn(header, {
+        Name = "BtnClose",
+        Text = "X",
+        Size = UDim2.fromOffset(36, 24),
+        Position = UDim2.new(1, -46, 0, 9),
+        BackgroundColor3 = COLORS.redDark,
+        TextSize = 12,
+        ZIndex = 14,
+    }, function()
+        if type(GENV.CatHub_AutoAuction_Cleanup) == "function" then
+            pcall(GENV.CatHub_AutoAuction_Cleanup)
+        end
+    end)
+
+    -- Draggable header
+    do
+        local dragging, dragStart, startPos = false, nil, nil
+        addConn(header.InputBegan, function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging = true
+                dragStart = inp.Position
+                startPos = main.Position
+            end
+        end)
+        addConn(UserInputService.InputEnded, function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+            end
+        end)
+        addConn(UserInputService.InputChanged, function(inp)
+            if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+                local delta = inp.Position - dragStart
+                main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            end
+        end)
+    end
+
+    -- Telemetry & Active Listing Bar (48..88)
+    local infoBar = Instance.new("Frame")
+    infoBar.Name = "InfoBar"
+    infoBar.Size = UDim2.new(1, -24, 0, 40)
+    infoBar.Position = UDim2.fromOffset(12, 48)
+    infoBar.BackgroundColor3 = COLORS.panel
+    infoBar.BorderSizePixel = 0
+    infoBar.ZIndex = 11
+    infoBar.Parent = main
+    mkCorner(infoBar, 8)
+    mkStroke(infoBar, COLORS.stroke, 1.1)
+
+    local lblInfoTop = mkLbl(infoBar, {
+        Name = "InfoTop",
+        Text = "Gems: 0  |  Slot: 0/1  |  Cooldown: SAN SANG  |  Mail: 0  |  Da chon: 0",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = COLORS.cyan,
+        Size = UDim2.new(1, -110, 0, 17),
+        Position = UDim2.fromOffset(10, 3),
+        ZIndex = 12,
+    })
+
+    local lblInfoBot = mkLbl(infoBar, {
+        Name = "InfoBot",
+        Text = "Trang thai: San sang",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+        TextColor3 = COLORS.gold,
+        Size = UDim2.new(1, -110, 0, 16),
+        Position = UDim2.fromOffset(10, 21),
+        ZIndex = 12,
+    })
+
+    local btnCancelActive = mkBtn(infoBar, {
+        Name = "BtnCancelActive",
+        Text = "HUY LIST",
+        Size = UDim2.fromOffset(88, 26),
+        Position = UDim2.new(1, -96, 0, 7),
+        BackgroundColor3 = COLORS.redDark,
+        StrokeColor = COLORS.red,
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        task.spawn(function()
+            local d = getData()
+            local active = getActiveListings(d)
+            if #active == 0 then return end
+            local a = active[1]
+            if a.o.cur ~= nil or (tonumber(a.o.nb) or 0) > 0 then
+                pushLog("Khong the huy: da co nguoi bid!", Color3.fromRGB(255, 130, 100))
+                if refreshUI then refreshUI(false) end
+                return
+            end
+            local res = invokeAuction("cancel", a.id)
+            if res and res.ok then
+                pushLog("Da huy phien dau gia: " .. Auction.Name(a.o.g), Color3.fromRGB(115, 225, 255))
+            else
+                pushLog("Huy that bai: " .. tostring(res and res.msg or "thu lai"), Color3.fromRGB(255, 100, 100))
+            end
+            if refreshUI then refreshUI(true) end
+        end)
+    end)
+    btnCancelActive.Visible = false
+
+    -- 5-Tab Bar: All / Pet / Hero / Gear / Setting (94..124)
+    local tabBar = Instance.new("Frame")
+    tabBar.Name = "TabBar"
+    tabBar.Size = UDim2.new(1, -24, 0, 30)
+    tabBar.Position = UDim2.fromOffset(12, 94)
+    tabBar.BackgroundTransparency = 1
+    tabBar.ZIndex = 11
+    tabBar.Parent = main
+
+    local tabBtns = {}
+    local tabW = 122
+    local tabGap = 6
+    for i, tabName in ipairs(TABS) do
+        local tb = mkBtn(tabBar, {
+            Name = "Tab_" .. tabName,
+            Text = tabName,
+            Size = UDim2.fromOffset(tabW, 28),
+            Position = UDim2.fromOffset((i - 1) * (tabW + tabGap), 1),
+            BackgroundColor3 = COLORS.panel,
+            StrokeColor = COLORS.stroke,
+            TextSize = 12,
+            Radius = 7,
+            ZIndex = 13,
+        }, function()
+            State.activeTab = tabName
+            if refreshUI then refreshUI(true) end
+        end)
+        tabBtns[tabName] = tb
+    end
+
+    --================================================================
+    --  CONTENT CONTAINER (130..380 -> height 250)
+    --================================================================
+    local contentWrap = Instance.new("Frame")
+    contentWrap.Name = "ContentWrap"
+    contentWrap.Size = UDim2.new(1, -24, 0, 250)
+    contentWrap.Position = UDim2.fromOffset(12, 130)
+    contentWrap.BackgroundColor3 = COLORS.panel
+    contentWrap.BorderSizePixel = 0
+    contentWrap.ZIndex = 11
+    contentWrap.Parent = main
+    mkCorner(contentWrap, 9)
+    mkStroke(contentWrap, COLORS.stroke, 1.1)
+
+    -- PANEL A: INVENTORY LIST PAGE (shared for All / Pet / Hero / Gear)
+    local listPage = Instance.new("Frame")
+    listPage.Name = "ListPage"
+    listPage.Size = UDim2.fromScale(1, 1)
+    listPage.BackgroundTransparency = 1
+    listPage.ZIndex = 12
+    listPage.Parent = contentWrap
+
+    -- Toolbar inside ListPage (y = 8..38)
+    local btnSelectAll = mkBtn(listPage, {
+        Name = "BtnSelectAll",
+        Text = "CHON ALL: OFF",
+        Size = UDim2.fromOffset(118, 28),
+        Position = UDim2.fromOffset(8, 8),
+        BackgroundColor3 = COLORS.panelAlt,
+        StrokeColor = COLORS.accent,
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        local tab = State.activeTab
+        if tab == "Setting" then return end
+        local hasFilter = (State.rarityFilter ~= "ALL" or State.searchText ~= "")
+        if hasFilter then
+            local n = 0
+            for _, entry in ipairs(State.items) do
+                if itemMatchesTab(entry, tab) and itemMatchesFilter(entry) then
+                    State.selectedKeys[entry.key] = true
+                    n += 1
+                end
+            end
+            pushLog(string.format("Da chon %d item dang hien trong [%s] (Loc: %s)", n, tab, State.rarityFilter), COLORS.green)
+        else
+            local nextVal = not State.selectAll[tab]
+            State.selectAll[tab] = nextVal
+            if nextVal then
+                for _, entry in ipairs(State.items) do
+                    if itemMatchesTab(entry, tab) then
+                        State.selectedKeys[entry.key] = true
+                    end
+                end
+                pushLog("Da BAT Chon ALL lien tuc cho muc [" .. tab .. "]", COLORS.green)
+            else
+                if tab == "All" then
+                    State.selectAll.Pet = false
+                    State.selectAll.Hero = false
+                    State.selectAll.Gear = false
+                end
+                pushLog("Da TAT Chon ALL cho muc [" .. tab .. "]", COLORS.textDim)
+            end
+        end
+        if refreshUI then refreshUI(true) end
+    end)
+
+    mkBtn(listPage, {
+        Name = "BtnClearSel",
+        Text = "BO CHON",
+        Size = UDim2.fromOffset(76, 28),
+        Position = UDim2.fromOffset(132, 8),
+        BackgroundColor3 = COLORS.redDark,
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        local tab = State.activeTab
+        if tab == "All" then
+            State.selectAll.All = false
+            State.selectAll.Pet = false
+            State.selectAll.Hero = false
+            State.selectAll.Gear = false
+            table.clear(State.selectedKeys)
+            table.clear(State.relistSigs)
+        else
+            State.selectAll[tab] = false
+            State.selectAll.All = false
+            for _, entry in ipairs(State.items) do
+                if itemMatchesTab(entry, tab) then
+                    State.selectedKeys[entry.key] = nil
+                end
+            end
+        end
+        pushLog("Da bo chon muc [" .. tab .. "]", COLORS.textDim)
+        if refreshUI then refreshUI(true) end
+    end)
+
+    local btnRarity = mkBtn(listPage, {
+        Name = "BtnRarity",
+        Text = "LOC: ALL",
+        Size = UDim2.fromOffset(86, 28),
+        Position = UDim2.fromOffset(214, 8),
+        BackgroundColor3 = Color3.fromRGB(36, 42, 68),
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        local idx = table.find(RARITY_FILTERS, State.rarityFilter) or 1
+        State.rarityFilter = RARITY_FILTERS[(idx % #RARITY_FILTERS) + 1]
+        if refreshUI then refreshUI(true) end
+    end)
+
+    local searchWrap = Instance.new("Frame")
+    searchWrap.Size = UDim2.fromOffset(220, 28)
+    searchWrap.Position = UDim2.fromOffset(306, 8)
+    searchWrap.BackgroundColor3 = COLORS.inputBg
+    searchWrap.BorderSizePixel = 0
+    searchWrap.ZIndex = 13
+    searchWrap.Parent = listPage
+    mkCorner(searchWrap, 6)
+    mkStroke(searchWrap, COLORS.stroke, 1)
+
+    local searchBox = Instance.new("TextBox")
+    searchBox.Name = "SearchBox"
+    searchBox.Size = UDim2.new(1, -12, 1, 0)
+    searchBox.Position = UDim2.fromOffset(6, 0)
+    searchBox.BackgroundTransparency = 1
+    searchBox.Font = Enum.Font.GothamMedium
+    searchBox.TextSize = 11
+    searchBox.TextColor3 = COLORS.text
+    searchBox.PlaceholderText = "Tim ten Pet / Hero / Gear..."
+    searchBox.PlaceholderColor3 = COLORS.textDim
+    searchBox.ClearTextOnFocus = false
+    searchBox.TextXAlignment = Enum.TextXAlignment.Left
+    searchBox.Text = ""
+    searchBox.ZIndex = 14
+    searchBox.Parent = searchWrap
+    addConn(searchBox:GetPropertyChangedSignal("Text"), function()
+        State.searchText = searchBox.Text
+        if refreshUI then refreshUI(true) end
+    end)
+
+    mkBtn(listPage, {
+        Name = "BtnRefresh",
+        Text = "REFRESH",
+        Size = UDim2.fromOffset(94, 28),
+        Position = UDim2.new(1, -102, 0, 8),
+        BackgroundColor3 = Color3.fromRGB(34, 88, 148),
+        TextSize = 11,
+        ZIndex = 14,
+    }, function()
+        task.spawn(function()
+            invokeAuction("mine")
+            if refreshUI then refreshUI(true) end
+        end)
+    end)
+
+    -- Scrollable Item List (y = 42..290)
+    local itemScroll = Instance.new("ScrollingFrame")
+    itemScroll.Name = "ItemScroll"
+    itemScroll.Size = UDim2.new(1, -16, 1, -50)
+    itemScroll.Position = UDim2.fromOffset(8, 42)
+    itemScroll.BackgroundColor3 = COLORS.inputBg
+    itemScroll.BorderSizePixel = 0
+    itemScroll.ScrollBarThickness = 5
+    itemScroll.ScrollBarImageColor3 = COLORS.accent
+    itemScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    itemScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    itemScroll.ZIndex = 12
+    itemScroll.Parent = listPage
+    mkCorner(itemScroll, 7)
+
+    local itemLayout = Instance.new("UIListLayout")
+    itemLayout.Padding = UDim.new(0, 5)
+    itemLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    itemLayout.Parent = itemScroll
+
+    local itemPad = Instance.new("UIPadding")
+    itemPad.PaddingTop = UDim.new(0, 6)
+    itemPad.PaddingBottom = UDim.new(0, 6)
+    itemPad.PaddingLeft = UDim.new(0, 6)
+    itemPad.PaddingRight = UDim.new(0, 8)
+    itemPad.Parent = itemScroll
+
+    local lblEmptyList = mkLbl(listPage, {
+        Name = "EmptyHint",
+        Text = "",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextColor3 = COLORS.textDim,
+        Align = Enum.TextXAlignment.Center,
+        VAlign = Enum.TextYAlignment.Center,
+        Wrap = true,
+        Size = UDim2.new(1, -60, 0, 70),
+        Position = UDim2.fromOffset(30, 125),
+        ZIndex = 15,
+    })
+    lblEmptyList.Visible = false
+
+    --================================================================
+    --  PANEL B: SETTING PAGE (mirrors in-game Auction House Settings!)
+    --================================================================
+    local settingPage = Instance.new("ScrollingFrame")
+    settingPage.Name = "SettingPage"
+    settingPage.Size = UDim2.new(1, -12, 1, -12)
+    settingPage.Position = UDim2.fromOffset(6, 6)
+    settingPage.BackgroundTransparency = 1
+    settingPage.BorderSizePixel = 0
+    settingPage.ScrollBarThickness = 5
+    settingPage.ScrollBarImageColor3 = COLORS.accent
+    settingPage.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    settingPage.CanvasSize = UDim2.new(0, 0, 0, 0)
+    settingPage.Visible = false
+    settingPage.ZIndex = 12
+    settingPage.Parent = contentWrap
+
+    local function mkSettingCard(yPos, height, titleText, strokeCol)
+        local card = Instance.new("Frame")
+        card.Size = UDim2.new(1, -10, 0, height)
+        card.Position = UDim2.fromOffset(2, yPos)
+        card.BackgroundColor3 = COLORS.panelAlt
+        card.BorderSizePixel = 0
+        card.ZIndex = 13
+        card.Parent = settingPage
+        mkCorner(card, 8)
+        mkStroke(card, strokeCol or COLORS.stroke, 1.1)
+        mkLbl(card, {
+            Text = titleText,
+            Font = Enum.Font.GothamBlack,
+            TextSize = 11,
+            TextColor3 = COLORS.gold,
+            Size = UDim2.new(1, -16, 0, 16),
+            Position = UDim2.fromOffset(10, 6),
+            ZIndex = 14,
+        })
+        return card
+    end
+
+    -- Card 1: Starting Price & Buy Now (exact in-game Sell controls)
+    local priceCard = mkSettingCard(4, 122, "CAI DAT GIA DAU GIA  (GIONG TRONG GAME)", COLORS.accent)
+
+    mkLbl(priceCard, {
+        Text = "STARTING PRICE (Gia khoi diem - Gems):",
+        TextSize = 11,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(260, 16),
+        Position = UDim2.fromOffset(10, 26),
+        ZIndex = 14,
+    })
+
+    local spWrap = Instance.new("Frame")
+    spWrap.Size = UDim2.fromOffset(220, 30)
+    spWrap.Position = UDim2.fromOffset(10, 44)
+    spWrap.BackgroundColor3 = COLORS.inputBg
+    spWrap.ZIndex = 14
+    spWrap.Parent = priceCard
+    mkCorner(spWrap, 6)
+    mkStroke(spWrap, COLORS.gold, 1)
+
+    local spBox = Instance.new("TextBox")
+    spBox.Name = "StartPriceBox"
+    spBox.Size = UDim2.new(1, -14, 1, 0)
+    spBox.Position = UDim2.fromOffset(7, 0)
+    spBox.BackgroundTransparency = 1
+    spBox.Font = Enum.Font.GothamBold
+    spBox.TextSize = 13
+    spBox.TextColor3 = COLORS.gold
+    spBox.PlaceholderText = "STARTING PRICE (>= 1)"
+    spBox.PlaceholderColor3 = COLORS.textDim
+    spBox.ClearTextOnFocus = false
+    spBox.TextXAlignment = Enum.TextXAlignment.Left
+    spBox.Text = tostring(Settings.startPrice)
+    spBox.ZIndex = 15
+    spBox.Parent = spWrap
+
+    addConn(spBox.FocusLost, function()
+        local digits = string.gsub(spBox.Text, "%D", "")
+        local n = tonumber(digits)
+        if n and n >= MIN_START then
+            Settings.startPrice = math.clamp(math.floor(n), MIN_START, MAX_PRICE)
+        else
+            Settings.startPrice = MIN_START
+        end
+        spBox.Text = tostring(Settings.startPrice)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    -- Exact in-game MIN / -10% / +10% + SUGGEST buttons
+    mkBtn(priceCard, {
+        Text = "MIN",
+        Size = UDim2.fromOffset(58, 30),
+        Position = UDim2.fromOffset(238, 44),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.startPrice = MIN_START
+        spBox.Text = tostring(Settings.startPrice)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkBtn(priceCard, {
+        Text = "-10%",
+        Size = UDim2.fromOffset(58, 30),
+        Position = UDim2.fromOffset(302, 44),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.startPrice = math.clamp(math.floor((Settings.startPrice or 100) * 0.9), MIN_START, MAX_PRICE)
+        spBox.Text = tostring(Settings.startPrice)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkBtn(priceCard, {
+        Text = "+10%",
+        Size = UDim2.fromOffset(58, 30),
+        Position = UDim2.fromOffset(366, 44),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        local cur = Settings.startPrice or 100
+        Settings.startPrice = math.clamp(math.floor(math.max(cur + 1, cur * 1.1)), MIN_START, MAX_PRICE)
+        spBox.Text = tostring(Settings.startPrice)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnSuggestMode = mkBtn(priceCard, {
+        Text = "AUTO MIN GOI Y: OFF",
+        Size = UDim2.fromOffset(172, 30),
+        Position = UDim2.fromOffset(432, 44),
+        BackgroundColor3 = Color3.fromRGB(48, 42, 74),
+        TextSize = 10,
+        ZIndex = 15,
+    }, function()
+        Settings.useSuggestedMin = not Settings.useSuggestedMin
+        if refreshUI then refreshUI(false) end
+    end)
+
+    -- Buy Now Row
+    local boWrap = Instance.new("Frame")
+    boWrap.Size = UDim2.fromOffset(220, 30)
+    boWrap.Position = UDim2.fromOffset(10, 82)
+    boWrap.BackgroundColor3 = COLORS.inputBg
+    boWrap.ZIndex = 14
+    boWrap.Parent = priceCard
+    mkCorner(boWrap, 6)
+    mkStroke(boWrap, COLORS.pink, 1)
+
+    local boBox = Instance.new("TextBox")
+    boBox.Name = "BuyNowBox"
+    boBox.Size = UDim2.new(1, -14, 1, 0)
+    boBox.Position = UDim2.fromOffset(7, 0)
+    boBox.BackgroundTransparency = 1
+    boBox.Font = Enum.Font.GothamBold
+    boBox.TextSize = 13
+    boBox.TextColor3 = COLORS.pink
+    boBox.PlaceholderText = "BUY NOW (TUY CHON)"
+    boBox.PlaceholderColor3 = COLORS.textDim
+    boBox.ClearTextOnFocus = false
+    boBox.TextXAlignment = Enum.TextXAlignment.Left
+    boBox.Text = Settings.buyNowPrice and tostring(Settings.buyNowPrice) or ""
+    boBox.ZIndex = 15
+    boBox.Parent = boWrap
+
+    addConn(boBox.FocusLost, function()
+        local digits = string.gsub(boBox.Text, "%D", "")
+        local n = tonumber(digits)
+        if n and n > 0 then
+            Settings.buyNowPrice = math.clamp(math.floor(n), 1, MAX_PRICE)
+        else
+            Settings.buyNowPrice = nil
+        end
+        boBox.Text = Settings.buyNowPrice and tostring(Settings.buyNowPrice) or ""
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkBtn(priceCard, {
+        Text = "NO BUY NOW",
+        Size = UDim2.fromOffset(122, 30),
+        Position = UDim2.fromOffset(238, 82),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.buyNowPrice = nil
+        boBox.Text = ""
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local lblPriceHint = mkLbl(priceCard, {
+        Text = "Phai > Starting Price (de trong = tat Buy Now)",
+        TextSize = 10,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(236, 30),
+        Position = UDim2.fromOffset(368, 82),
+        Wrap = true,
+        ZIndex = 14,
+    })
+
+    -- Card 2: Duration (HOW LONG: 15M / 30M / 1H / 2H) & Stack Quantity (- / N / + / MAX)
+    local durCard = mkSettingCard(134, 96, "THOI GIAN & SO LUONG STACK  (HOW LONG & HOW MANY)", COLORS.cyan)
+
+    mkLbl(durCard, {
+        Text = "HOW LONG:",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = COLORS.text,
+        Size = UDim2.fromOffset(90, 28),
+        Position = UDim2.fromOffset(10, 26),
+        ZIndex = 14,
+    })
+
+    local hourBtns = {}
+    for i, h in ipairs(HOURS_LIST) do
+        local hb = mkBtn(durCard, {
+            Name = "Hour_" .. tostring(h),
+            Text = Auction.HoursText(h),
+            Size = UDim2.fromOffset(66, 28),
+            Position = UDim2.fromOffset(104 + (i - 1) * 72, 26),
+            BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+            TextSize = 12,
+            ZIndex = 15,
+        }, function()
+            Settings.hours = h
+            if refreshUI then refreshUI(false) end
+        end)
+        hourBtns[h] = hb
+    end
+
+    mkLbl(durCard, {
+        Text = "STACK QTY:",
+        Font = Enum.Font.GothamBold,
+        TextSize = 11,
+        TextColor3 = COLORS.text,
+        Size = UDim2.fromOffset(90, 28),
+        Position = UDim2.fromOffset(10, 60),
+        ZIndex = 14,
+    })
+
+    mkBtn(durCard, {
+        Text = "-",
+        Size = UDim2.fromOffset(36, 28),
+        Position = UDim2.fromOffset(104, 60),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 15,
+        ZIndex = 15,
+    }, function()
+        Settings.stackQtyMax = false
+        Settings.stackQty = math.clamp((Settings.stackQty or 1) - 1, 1, MAX_QTY)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local qtyWrap = Instance.new("Frame")
+    qtyWrap.Size = UDim2.fromOffset(74, 28)
+    qtyWrap.Position = UDim2.fromOffset(146, 60)
+    qtyWrap.BackgroundColor3 = COLORS.inputBg
+    qtyWrap.ZIndex = 14
+    qtyWrap.Parent = durCard
+    mkCorner(qtyWrap, 6)
+    mkStroke(qtyWrap, COLORS.stroke, 1)
+
+    local qtyBox = Instance.new("TextBox")
+    qtyBox.Size = UDim2.fromScale(1, 1)
+    qtyBox.BackgroundTransparency = 1
+    qtyBox.Font = Enum.Font.GothamBold
+    qtyBox.TextSize = 12
+    qtyBox.TextColor3 = COLORS.cyan
+    qtyBox.Text = tostring(Settings.stackQty)
+    qtyBox.ClearTextOnFocus = false
+    qtyBox.ZIndex = 15
+    qtyBox.Parent = qtyWrap
+    addConn(qtyBox.FocusLost, function()
+        local n = tonumber(string.gsub(qtyBox.Text, "%D", ""))
+        Settings.stackQtyMax = false
+        Settings.stackQty = math.clamp(math.floor(n or 1), 1, MAX_QTY)
+        qtyBox.Text = tostring(Settings.stackQty)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkBtn(durCard, {
+        Text = "+",
+        Size = UDim2.fromOffset(36, 28),
+        Position = UDim2.fromOffset(226, 60),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 15,
+        ZIndex = 15,
+    }, function()
+        Settings.stackQtyMax = false
+        Settings.stackQty = math.clamp((Settings.stackQty or 1) + 1, 1, MAX_QTY)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnQtyMax = mkBtn(durCard, {
+        Text = "MAX (100)",
+        Size = UDim2.fromOffset(92, 28),
+        Position = UDim2.fromOffset(268, 60),
+        BackgroundColor3 = Color3.fromRGB(40, 74, 140),
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.stackQtyMax = not Settings.stackQtyMax
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkLbl(durCard, {
+        Text = "(Ap dung cho Hero Stack / Egg / Key / Voucher)",
+        TextSize = 10,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(235, 28),
+        Position = UDim2.fromOffset(368, 60),
+        Wrap = true,
+        ZIndex = 14,
+    })
+
+    -- Card 3: Live Fee / Tax / Net Preview (exact in-game formulas)
+    local previewCard = mkSettingCard(238, 68, "DU TINH PHI & THUE  (FEE / 10% TAX / NET)", COLORS.gold)
+    local lblFeePreview = mkLbl(previewCard, {
+        Text = "Phi list: --  |  Thue: 10%  |  Thuc nhan: --",
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 11,
+        TextColor3 = COLORS.cyan,
+        Size = UDim2.new(1, -20, 0, 18),
+        Position = UDim2.fromOffset(10, 26),
+        ZIndex = 14,
+    })
+    local lblTaxWarn = mkLbl(previewCard, {
+        Text = "Gia hop le — san sang list lien tuc.",
+        Font = Enum.Font.GothamMedium,
+        TextSize = 11,
+        TextColor3 = COLORS.green,
+        Size = UDim2.new(1, -20, 0, 18),
+        Position = UDim2.fromOffset(10, 46),
+        ZIndex = 14,
+    })
+
+    -- Card 4: Automation & Safety Options
+    local autoCard = mkSettingCard(314, 108, "TU DONG HOA & AN TOAN", COLORS.green)
+
+    local btnAutoClaim = mkBtn(autoCard, {
+        Text = "AUTO CLAIM MAIL: ON",
+        Size = UDim2.fromOffset(192, 28),
+        Position = UDim2.fromOffset(10, 28),
+        BackgroundColor3 = COLORS.greenDark,
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.autoClaimMail = not Settings.autoClaimMail
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnAutoRelist = mkBtn(autoCard, {
+        Text = "AUTO RE-LIST UNSOLD: ON",
+        Size = UDim2.fromOffset(196, 28),
+        Position = UDim2.fromOffset(208, 28),
+        BackgroundColor3 = COLORS.greenDark,
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.autoRelistUnsold = not Settings.autoRelistUnsold
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnAntiAfk = mkBtn(autoCard, {
+        Text = "ANTI-AFK: ON",
+        Size = UDim2.fromOffset(192, 28),
+        Position = UDim2.fromOffset(410, 28),
+        BackgroundColor3 = COLORS.greenDark,
+        TextSize = 11,
+        ZIndex = 15,
+    }, function()
+        Settings.autoAntiAfk = not Settings.autoAntiAfk
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkLbl(autoCard, {
+        Text = "Giu toi thieu Gems:",
+        TextSize = 11,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(122, 28),
+        Position = UDim2.fromOffset(10, 68),
+        ZIndex = 14,
+    })
+
+    local resWrap = Instance.new("Frame")
+    resWrap.Size = UDim2.fromOffset(145, 28)
+    resWrap.Position = UDim2.fromOffset(134, 68)
+    resWrap.BackgroundColor3 = COLORS.inputBg
+    resWrap.ZIndex = 14
+    resWrap.Parent = autoCard
+    mkCorner(resWrap, 6)
+    mkStroke(resWrap, COLORS.stroke, 1)
+
+    local resBox = Instance.new("TextBox")
+    resBox.Size = UDim2.new(1, -10, 1, 0)
+    resBox.Position = UDim2.fromOffset(5, 0)
+    resBox.BackgroundTransparency = 1
+    resBox.Font = Enum.Font.GothamBold
+    resBox.TextSize = 12
+    resBox.TextColor3 = COLORS.text
+    resBox.Text = tostring(Settings.reserveGems)
+    resBox.ClearTextOnFocus = false
+    resBox.ZIndex = 15
+    resBox.Parent = resWrap
+    addConn(resBox.FocusLost, function()
+        local n = tonumber(string.gsub(resBox.Text, "%D", "")) or 0
+        Settings.reserveGems = math.max(0, math.floor(n))
+        resBox.Text = tostring(Settings.reserveGems)
+        if refreshUI then refreshUI(false) end
+    end)
+
+    mkLbl(autoCard, {
+        Text = "Check moi (giay):",
+        TextSize = 11,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(115, 28),
+        Position = UDim2.fromOffset(298, 68),
+        ZIndex = 14,
+    })
+
+    local intWrap = Instance.new("Frame")
+    intWrap.Size = UDim2.fromOffset(64, 28)
+    intWrap.Position = UDim2.fromOffset(416, 68)
+    intWrap.BackgroundColor3 = COLORS.inputBg
+    intWrap.ZIndex = 14
+    intWrap.Parent = autoCard
+    mkCorner(intWrap, 6)
+    mkStroke(intWrap, COLORS.stroke, 1)
+
+    local intBox = Instance.new("TextBox")
+    intBox.Size = UDim2.fromScale(1, 1)
+    intBox.BackgroundTransparency = 1
+    intBox.Font = Enum.Font.GothamBold
+    intBox.TextSize = 12
+    intBox.TextColor3 = COLORS.cyan
+    intBox.Text = tostring(Settings.checkInterval)
+    intBox.ClearTextOnFocus = false
+    intBox.ZIndex = 15
+    intBox.Parent = intWrap
+    addConn(intBox.FocusLost, function()
+        local n = tonumber(string.gsub(intBox.Text, "%D", "")) or 5
+        Settings.checkInterval = math.clamp(math.floor(n), 3, 60)
+        intBox.Text = tostring(Settings.checkInterval)
+    end)
+
+    local settingSpacer = Instance.new("Frame")
+    settingSpacer.Size = UDim2.new(1, 0, 0, 12)
+    settingSpacer.Position = UDim2.fromOffset(0, 428)
+    settingSpacer.BackgroundTransparency = 1
+    settingSpacer.Parent = settingPage
+
+    --================================================================
+    --  LIVE LOG STRIP (386..424)
+    --================================================================
+    local logCard = Instance.new("Frame")
+    logCard.Name = "LogCard"
+    logCard.Size = UDim2.new(1, -24, 0, 38)
+    logCard.Position = UDim2.fromOffset(12, 386)
+    logCard.BackgroundColor3 = COLORS.inputBg
+    logCard.BorderSizePixel = 0
+    logCard.ZIndex = 11
+    logCard.Parent = main
+    mkCorner(logCard, 7)
+    mkStroke(logCard, COLORS.stroke, 1)
+
+    local lblLogs = mkLbl(logCard, {
+        Name = "Logs",
+        Text = "Cat Hub Auto Auction san sang...",
+        Font = Enum.Font.Code,
+        TextSize = 10,
+        TextColor3 = Color3.fromRGB(190, 202, 230),
+        VAlign = Enum.TextYAlignment.Top,
+        Wrap = true,
+        Size = UDim2.new(1, -14, 1, -6),
+        Position = UDim2.fromOffset(7, 3),
+        ZIndex = 12,
+    })
+
+    --================================================================
+    --  PERSISTENT ACTION FOOTER (430..468)
+    --================================================================
+    local footer = Instance.new("Frame")
+    footer.Name = "Footer"
+    footer.Size = UDim2.new(1, -24, 0, 38)
+    footer.Position = UDim2.fromOffset(12, 430)
+    footer.BackgroundTransparency = 1
+    footer.ZIndex = 11
+    footer.Parent = main
+
+    local btnStartStop = mkBtn(footer, {
+        Name = "BtnStartStop",
+        Text = "BAT AUTO DAU GIA",
+        Size = UDim2.fromOffset(230, 36),
+        Position = UDim2.fromOffset(0, 1),
+        BackgroundColor3 = COLORS.greenDark,
+        StrokeColor = COLORS.green,
+        StrokeThickness = 1.4,
+        TextSize = 13,
+        Radius = 8,
+        ZIndex = 14,
+    }, function()
+        State.running = not State.running
+        if State.running then
+            State.retryAfter = 0
+            State.retryReason = nil
+            State.fullStreak = 0
+            pushLog("DA BAT AUTO DAU GIA! (Bam SAVE de tu chay khi Rejoin)", COLORS.green)
+        else
+            if State.savedAutoRunning then
+                pushLog("DA DUNG AUTO! (Rejoin van dang BAT — bam SAVE neu muon tat han)", COLORS.orange)
+            else
+                pushLog("DA DUNG AUTO DAU GIA.", COLORS.textDim)
+            end
+        end
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnSave = mkBtn(footer, {
+        Name = "BtnSave",
+        Text = "SAVE",
+        Size = UDim2.fromOffset(146, 36),
+        Position = UDim2.fromOffset(238, 1),
+        BackgroundColor3 = Color3.fromRGB(78, 46, 152),
+        StrokeColor = COLORS.gold,
+        StrokeThickness = 1.4,
+        TextSize = 13,
+        Radius = 8,
+        ZIndex = 14,
+    }, function()
+        saveConfigToDisk()
+        if refreshUI then refreshUI(false) end
+    end)
+
+    local btnClaimMail = mkBtn(footer, {
+        Name = "BtnClaimMail",
+        Text = "CLAIM MAIL (0)",
+        Size = UDim2.fromOffset(132, 36),
+        Position = UDim2.fromOffset(392, 1),
+        BackgroundColor3 = Color3.fromRGB(34, 62, 102),
+        StrokeColor = COLORS.cyan,
+        TextSize = 11,
+        Radius = 8,
+        ZIndex = 14,
+    }, function()
+        task.spawn(function()
+            doClaimAllMail(false)
+            if refreshUI then refreshUI(true) end
+        end)
+    end)
+
+    mkBtn(footer, {
+        Name = "BtnRejoin",
+        Text = "REJOIN",
+        Size = UDim2.fromOffset(104, 36),
+        Position = UDim2.fromOffset(532, 1),
+        BackgroundColor3 = Color3.fromRGB(48, 40, 74),
+        StrokeColor = COLORS.stroke,
+        TextSize = 11,
+        Radius = 8,
+        ZIndex = 14,
+    }, function()
+        if State.savedAutoRunning then
+            writeSelfScriptToWorkspace()
+            armTeleportQueueOnce()
+        end
+        pushLog("Dang Rejoin server...", COLORS.cyan)
+        pcall(function()
+            if #Players:GetPlayers() <= 1 then
+                TeleportService:Teleport(game.PlaceId, LP)
+            else
+                TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP)
+            end
+        end)
+    end)
+
+    State.ui = {
+        sg              = sg,
+        main            = main,
+        miniBtn         = miniBtn,
+        lblHeaderSub    = lblHeaderSub,
+        lblRejoinPill   = lblRejoinPill,
+        lblInfoTop      = lblInfoTop,
+        lblInfoBot      = lblInfoBot,
+        btnCancelActive = btnCancelActive,
+        tabBtns         = tabBtns,
+        listPage        = listPage,
+        settingPage     = settingPage,
+        btnSelectAll    = btnSelectAll,
+        btnRarity       = btnRarity,
+        itemScroll      = itemScroll,
+        lblEmptyList    = lblEmptyList,
+        spBox           = spBox,
+        boBox           = boBox,
+        qtyBox          = qtyBox,
+        resBox          = resBox,
+        intBox          = intBox,
+        hourBtns        = hourBtns,
+        btnQtyMax       = btnQtyMax,
+        btnSuggestMode  = btnSuggestMode,
+        lblPriceHint    = lblPriceHint,
+        lblFeePreview   = lblFeePreview,
+        lblTaxWarn      = lblTaxWarn,
+        btnAutoClaim    = btnAutoClaim,
+        btnAutoRelist   = btnAutoRelist,
+        btnAntiAfk      = btnAntiAfk,
+        lblLogs         = lblLogs,
+        btnStartStop    = btnStartStop,
+        btnSave         = btnSave,
+        btnClaimMail    = btnClaimMail,
+        lastRowSig      = "",
+    }
+end
+
+--// Rebuild visible item rows only when inventory/tab/filter/selection signature changes
+local function rebuildItemRows()
+    local ui = State.ui
+    if not ui or State.activeTab == "Setting" then return end
+
+    local tab = State.activeTab
+    local visible = {}
+    local sigParts = { tab, State.rarityFilter, State.searchText, tostring(State.selectAll.All), tostring(State.selectAll[tab]) }
+
+    for _, entry in ipairs(State.items) do
+        if itemMatchesTab(entry, tab) and itemMatchesFilter(entry) then
+            table.insert(visible, entry)
+            table.insert(sigParts, entry.key .. ":" .. tostring(entry.have) .. ":" .. (isItemSelected(entry) and "1" or "0"))
+        end
+    end
+
+    local sig = table.concat(sigParts, "|")
+    if ui.lastRowSig == sig then return end
+    ui.lastRowSig = sig
+
+    for _, child in ipairs(ui.itemScroll:GetChildren()) do
+        if child:IsA("GuiObject") then
+            child:Destroy()
+        end
+    end
+
+    if #visible == 0 then
+        ui.lblEmptyList.Visible = true
+        if tab == "Hero" then
+            ui.lblEmptyList.Text = "Chua co Hero Unit / Fighter Skin co the dau gia trong tui.\n(Trong game chi list duoc Hero Stack sc_* hoac Fighter Skin fsk_* — Hero thuong khong trade/dau gia duoc.)"
+        elseif tab == "Gear" then
+            ui.lblEmptyList.Text = "Chua co Gear Mythic+ (chua deo, chua khoa) de dau gia."
+        elseif tab == "Pet" then
+            ui.lblEmptyList.Text = "Chua co Pet (chua trang bi, chua khoa) de dau gia."
+        else
+            ui.lblEmptyList.Text = "Khong tim thay item hop le nao trong tui (hoac khong khop bo loc)."
+        end
+        return
+    end
+    ui.lblEmptyList.Visible = false
+
+    for idx, entry in ipairs(visible) do
+        local sel = isItemSelected(entry)
+        local row = Instance.new("TextButton")
+        row.Name = "Row_" .. entry.key
+        row.AutoButtonColor = false
+        row.Size = UDim2.new(1, -2, 0, 46)
+        row.BackgroundColor3 = sel and Color3.fromRGB(26, 44, 38) or COLORS.panel
+        row.BorderSizePixel = 0
+        row.Text = ""
+        row.LayoutOrder = idx
+        row.ZIndex = 13
+        row.Parent = ui.itemScroll
+        mkCorner(row, 7)
+        mkStroke(row, sel and COLORS.green or COLORS.stroke, sel and 1.4 or 1)
+
+        -- Checkbox
+        local chk = Instance.new("Frame")
+        chk.Size = UDim2.fromOffset(22, 22)
+        chk.Position = UDim2.fromOffset(10, 12)
+        chk.BackgroundColor3 = sel and COLORS.green or COLORS.inputBg
+        chk.BorderSizePixel = 0
+        chk.ZIndex = 14
+        chk.Parent = row
+        mkCorner(chk, 5)
+        mkStroke(chk, sel and COLORS.green or COLORS.stroke, 1.2)
+
+        mkLbl(chk, {
+            Text = sel and "✓" or "",
+            Font = Enum.Font.GothamBlack,
+            TextSize = 14,
+            TextColor3 = Color3.fromRGB(10, 20, 16),
+            Align = Enum.TextXAlignment.Center,
+            Size = UDim2.fromScale(1, 1),
+            ZIndex = 15,
+        })
+
+        -- Category Badge
+        local badgeF = Instance.new("Frame")
+        badgeF.Size = UDim2.fromOffset(52, 20)
+        badgeF.Position = UDim2.fromOffset(40, 13)
+        badgeF.BackgroundColor3 = BADGE_COLORS[entry.badge] or COLORS.accent
+        badgeF.BackgroundTransparency = 0.78
+        badgeF.BorderSizePixel = 0
+        badgeF.ZIndex = 14
+        badgeF.Parent = row
+        mkCorner(badgeF, 5)
+        mkStroke(badgeF, BADGE_COLORS[entry.badge] or COLORS.accent, 1, 0.35)
+
+        mkLbl(badgeF, {
+            Text = entry.badge,
+            Font = Enum.Font.GothamBlack,
+            TextSize = 10,
+            TextColor3 = BADGE_COLORS[entry.badge] or COLORS.text,
+            Align = Enum.TextXAlignment.Center,
+            Size = UDim2.fromScale(1, 1),
+            ZIndex = 15,
+        })
+
+        -- Item Name & Stats
+        mkLbl(row, {
+            Text = entry.name .. (entry.ref.k == "stack" and ("  (x" .. entry.have .. ")") or ""),
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextColor3 = entry.color,
+            Size = UDim2.new(1, -210, 0, 18),
+            Position = UDim2.fromOffset(100, 5),
+            ZIndex = 14,
+        })
+
+        mkLbl(row, {
+            Text = entry.subText,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 10,
+            TextColor3 = COLORS.textDim,
+            Size = UDim2.new(1, -210, 0, 15),
+            Position = UDim2.fromOffset(100, 25),
+            ZIndex = 14,
+        })
+
+        -- Fee & Unit Min on Right
+        local liveFee = Auction.ListFee(buildListingItem(entry))
+        mkLbl(row, {
+            Text = "Fee: " .. fmtShort(liveFee),
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = COLORS.gold,
+            Align = Enum.TextXAlignment.Right,
+            Size = UDim2.fromOffset(96, 18),
+            Position = UDim2.new(1, -106, 0, 6),
+            ZIndex = 14,
+        })
+
+        mkLbl(row, {
+            Text = "Goi y: " .. fmtShort(entry.unitMin),
+            Font = Enum.Font.GothamMedium,
+            TextSize = 10,
+            TextColor3 = COLORS.cyan,
+            Align = Enum.TextXAlignment.Right,
+            Size = UDim2.fromOffset(96, 14),
+            Position = UDim2.new(1, -106, 0, 25),
+            ZIndex = 14,
+        })
+
+        addConn(row.Activated, function()
+            if State.selectAll.All or State.selectAll[entry.category] then
+                -- Break out of SelectAll into explicit selection minus this item
+                local prevAll = State.selectAll.All
+                State.selectAll.All = false
+                State.selectAll[entry.category] = false
+                for _, it in ipairs(State.items) do
+                    if (prevAll or it.category == entry.category) and it.key ~= entry.key then
+                        State.selectedKeys[it.key] = true
+                    end
+                end
+                State.selectedKeys[entry.key] = nil
+            else
+                if State.selectedKeys[entry.key] then
+                    State.selectedKeys[entry.key] = nil
+                else
+                    State.selectedKeys[entry.key] = true
+                end
+            end
+            if refreshUI then refreshUI(true) end
+        end)
+    end
+end
+
+refreshUI = function(rebuildRows)
+    ensureHighIdentity()
+    local ui = State.ui
+    if not ui or not ui.sg or not ui.sg.Parent then return end
+
+    local d = getData()
+    if d and rebuildRows then
+        refreshInventoryAndRelist(d)
+    end
+
+    -- Count per tab
+    local counts = { All = #State.items, Pet = 0, Hero = 0, Gear = 0 }
+    local selectedCount = 0
+    for _, entry in ipairs(State.items) do
+        if counts[entry.category] ~= nil then
+            counts[entry.category] += 1
+        end
+        if isItemSelected(entry) then
+            selectedCount += 1
+        end
+    end
+
+    -- Update Tabs
+    for _, tName in ipairs(TABS) do
+        local tb = ui.tabBtns[tName]
+        local isAct = (State.activeTab == tName)
+        if tName == "Setting" then
+            tb.Text = "Setting"
+        else
+            tb.Text = string.format("%s (%d)", tName, counts[tName] or 0)
+        end
+        tb.BackgroundColor3 = isAct and Color3.fromRGB(64, 42, 128) or COLORS.panel
+        tb.TextColor3 = isAct and COLORS.gold or COLORS.text
+        local st = tb:FindFirstChildOfClass("UIStroke")
+        if st then st.Color = isAct and COLORS.gold or COLORS.stroke end
+    end
+
+    ui.listPage.Visible = (State.activeTab ~= "Setting")
+    ui.settingPage.Visible = (State.activeTab == "Setting")
+
+    -- Header & Telemetry
+    local lv = d and (tonumber(d.level) or 1) or 0
+    local gems = d and (tonumber(d.gems) or 0) or 0
+    local active = getActiveListings(d)
+    local rawActiveCnt = getRawActiveCount(d)
+    local maxSlots = d and Auction.Slots(d) or 1
+    local cdLeft = getCooldownLeft(d)
+    local mailCnt = (d and MailMod) and MailMod.Count(d) or 0
+    local nowClk = os.clock()
+
+    ui.lblHeaderSub.Text = string.format("Acc: %s (Lv %d)  |  Da list: %d  |  Da claim: %d",
+        LP.Name, lv, State.listedCount, State.claimedCount)
+
+    if State.savedAutoRunning and State.running then
+        ui.lblRejoinPill.Text = "REJOIN AUTO: BAT"
+        ui.lblRejoinPill.TextColor3 = COLORS.green
+    elseif State.savedAutoRunning and not State.running then
+        ui.lblRejoinPill.Text = "REJOIN: VAN BAT (AN SAVE!)"
+        ui.lblRejoinPill.TextColor3 = COLORS.orange
+    else
+        ui.lblRejoinPill.Text = "REJOIN AUTO: TAT"
+        ui.lblRejoinPill.TextColor3 = COLORS.textDim
+    end
+
+    local ahCapTxt = State.globalTotal and string.format("  |  AH: %d/%d", State.globalTotal, tonumber(Auction.Cap) or 2000) or ""
+    ui.lblInfoTop.Text = string.format("Gems: %s  |  Slot: %d/%d  |  CD: %s  |  Mail: %d/%d  |  Chon: %d%s",
+        fmtShort(gems), rawActiveCnt, maxSlots, fmtTimeLeft(cdLeft), mailCnt, MailMod and MailMod.Max or 30, selectedCount, ahCapTxt)
+
+    if rawActiveCnt > 0 then
+        local a = active[1]
+        if a and type(a.o.g) == "table" then
+            local left = math.max(0, (tonumber(a.o.exp) or 0) - serverNow())
+            local bidTxt = a.o.cur and (fmtShort(a.o.cur) .. " (" .. tostring(a.o.nb or 0) .. " bids)") or ("Start " .. fmtShort(a.o.sp or 0))
+            local timeTxt = (a.o.st ~= "open") and "Dang xac nhan..." or (left > 0 and ("Con " .. fmtTimeLeft(left)) or "Settling...")
+            ui.lblInfoBot.Text = string.format("DANG BAN: %s | %s | %s",
+                Auction.Name(a.o.g), bidTxt, timeTxt)
+            ui.btnCancelActive.Visible = (a.o.st == "open" and a.o.cur == nil and (tonumber(a.o.nb) or 0) == 0)
+        else
+            ui.lblInfoBot.Text = string.format("Slot dang ban (%d/%d) — dang dong bo...", rawActiveCnt, maxSlots)
+            ui.btnCancelActive.Visible = false
+        end
+    elseif State.running and nowClk < State.pendingListUntil then
+        ui.lblInfoBot.Text = string.format("Dang xac nhan phien dau gia voi server (%ds)...", math.max(1, math.ceil(State.pendingListUntil - nowClk)))
+        ui.btnCancelActive.Visible = false
+    elseif State.running and nowClk < State.retryAfter then
+        ui.lblInfoBot.Text = string.format("%s — tu thu lai sau %ds (khong mat phi)",
+            State.retryReason or "AH server dang day", math.max(1, math.ceil(State.retryAfter - nowClk)))
+        ui.btnCancelActive.Visible = false
+    else
+        ui.lblInfoBot.Text = State.statusLine
+        ui.btnCancelActive.Visible = false
+    end
+
+    -- List Toolbar state
+    if State.activeTab ~= "Setting" then
+        local tabAllOn = State.selectAll.All or State.selectAll[State.activeTab]
+        ui.btnSelectAll.Text = tabAllOn and "CHON ALL: ON" or "CHON ALL: OFF"
+        ui.btnSelectAll.BackgroundColor3 = tabAllOn and COLORS.greenDark or COLORS.panelAlt
+        ui.btnRarity.Text = "LOC: " .. State.rarityFilter
+    end
+
+    -- Setting Controls state
+    for h, hb in pairs(ui.hourBtns) do
+        local on = (Settings.hours == h)
+        hb.BackgroundColor3 = on and Color3.fromRGB(190, 140, 28) or Color3.fromRGB(40, 74, 140)
+        hb.TextColor3 = on and Color3.fromRGB(16, 14, 10) or COLORS.text
+    end
+
+    if not ui.spBox:IsFocused() then ui.spBox.Text = tostring(Settings.startPrice) end
+    if not ui.boBox:IsFocused() then ui.boBox.Text = Settings.buyNowPrice and tostring(Settings.buyNowPrice) or "" end
+    if not ui.qtyBox:IsFocused() then ui.qtyBox.Text = Settings.stackQtyMax and "MAX" or tostring(Settings.stackQty) end
+    if not ui.resBox:IsFocused() then ui.resBox.Text = tostring(Settings.reserveGems) end
+    if not ui.intBox:IsFocused() then ui.intBox.Text = tostring(Settings.checkInterval) end
+
+    ui.btnQtyMax.BackgroundColor3 = Settings.stackQtyMax and COLORS.greenDark or Color3.fromRGB(40, 74, 140)
+    ui.btnSuggestMode.Text = Settings.useSuggestedMin and "AUTO MIN GOI Y: ON" or "AUTO MIN GOI Y: OFF"
+    ui.btnSuggestMode.BackgroundColor3 = Settings.useSuggestedMin and COLORS.greenDark or Color3.fromRGB(48, 42, 74)
+
+    ui.btnAutoClaim.Text = "AUTO CLAIM MAIL: " .. (Settings.autoClaimMail and "ON" or "OFF")
+    ui.btnAutoClaim.BackgroundColor3 = Settings.autoClaimMail and COLORS.greenDark or COLORS.redDark
+    ui.btnAutoRelist.Text = "AUTO RE-LIST UNSOLD: " .. (Settings.autoRelistUnsold and "ON" or "OFF")
+    ui.btnAutoRelist.BackgroundColor3 = Settings.autoRelistUnsold and COLORS.greenDark or COLORS.redDark
+    ui.btnAntiAfk.Text = "ANTI-AFK: " .. (Settings.autoAntiAfk and "ON" or "OFF")
+    ui.btnAntiAfk.BackgroundColor3 = Settings.autoAntiAfk and COLORS.greenDark or COLORS.redDark
+
+    -- Fee / Tax / Net Preview (exact Shared.Auction formulas)
+    local queue = getSelectedQueue()
+    local sample = queue[1] or State.items[1]
+    local previewSp = sample and select(1, getEffectivePrices(sample)) or Settings.startPrice
+    local previewBo = Settings.buyNowPrice
+    local sampleItem = sample and buildListingItem(sample) or nil
+    local sampleFee = sampleItem and Auction.Fee(previewSp, sampleItem) or (Auction.ListFees and Auction.ListFees.low or 500)
+    local taxPct = math.floor((Auction.TaxRate or 0.1) * 100)
+    local netSp = Auction.Net(previewSp)
+    local boPreview = (previewBo and previewBo > previewSp) and (" | BuyNow nhan: " .. fmtShort(Auction.Net(previewBo))) or ""
+
+    ui.lblFeePreview.Text = string.format("Phi list (%s): %s  |  Thue: %d%%  |  Nhan @Start: %s%s",
+        sample and sample.badge or "Mau", fmtCommas(sampleFee), taxPct, fmtShort(netSp), boPreview)
+
+    if previewBo ~= nil and previewBo <= previewSp then
+        ui.lblTaxWarn.Text = "LOI: Buy Now phai LON HON Starting Price!"
+        ui.lblTaxWarn.TextColor3 = COLORS.red
+    elseif d and not Auction.LevelOk(d, LP.UserId) then
+        ui.lblTaxWarn.Text = "CHU Y: Can Player Lv " .. tostring(Auction.MinLevel or 50) .. "+ de mo Auction House!"
+        ui.lblTaxWarn.TextColor3 = COLORS.orange
+    elseif d and gems < sampleFee then
+        ui.lblTaxWarn.Text = "THIEU GEMS: Can " .. fmtCommas(sampleFee) .. " Gems cho phi list (co " .. fmtCommas(gems) .. ")."
+        ui.lblTaxWarn.TextColor3 = COLORS.red
+    else
+        ui.lblTaxWarn.Text = string.format("Hop le — Thoi gian: %s | Stack Qty: %s | Hang doi: %d item",
+            Auction.HoursText(Settings.hours), Settings.stackQtyMax and "MAX" or tostring(Settings.stackQty), #queue)
+        ui.lblTaxWarn.TextColor3 = COLORS.green
+    end
+
+    -- Footer Buttons
+    if State.running then
+        ui.btnStartStop.Text = "DANG CHAY  —  AN DE DUNG"
+        ui.btnStartStop.BackgroundColor3 = COLORS.redDark
+        local st = ui.btnStartStop:FindFirstChildOfClass("UIStroke")
+        if st then st.Color = COLORS.red end
+        ui.miniBtn.Text = "CAT HUB | AUCTION: ON"
+    else
+        ui.btnStartStop.Text = "BAT AUTO DAU GIA"
+        ui.btnStartStop.BackgroundColor3 = COLORS.greenDark
+        local st = ui.btnStartStop:FindFirstChildOfClass("UIStroke")
+        if st then st.Color = COLORS.green end
+        ui.miniBtn.Text = "CAT HUB | AUCTION: OFF"
+    end
+
+    ui.btnSave.Text = State.running and "SAVE (AUTO: BAT)" or "SAVE (AUTO: DUNG)"
+    ui.btnClaimMail.Text = string.format("CLAIM MAIL (%d)", mailCnt)
+
+    -- Logs (top 2 lines in compact 38px log strip)
+    local logLines = {}
+    for i = 1, math.min(2, #State.logs) do
+        table.insert(logLines, State.logs[i].text)
+    end
+    ui.lblLogs.Text = (#logLines > 0) and table.concat(logLines, "\n") or "Cat Hub Auto Auction san sang..."
+
+    if rebuildRows then
+        rebuildItemRows()
+    end
+end
+
+--====================================================================
+--  EVENT HOOKS, ANTI-AFK, CLEANUP & BACKGROUND LOOPS
+--====================================================================
+addConn(LP.Idled, function()
+    if not Settings.autoAntiAfk or not VirtualUser then return end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+-- Backup teleport hook in case player teleports after saving
+addConn(LP.OnTeleport, function(tpState)
+    if tpState == Enum.TeleportState.Started and State.savedAutoRunning then
+        writeSelfScriptToWorkspace()
+        armTeleportQueueOnce()
+    end
+end)
+
+-- Debounced UI refresh when server pushes player data updates
+if RE_Data then
+    local pendingDataRefresh = false
+    addConn(RE_Data.OnClientEvent, function()
+        if pendingDataRefresh or not State.alive then return end
+        pendingDataRefresh = true
+        task.delay(0.35, function()
+            pendingDataRefresh = false
+            if State.alive and not State.minimized then
+                pcall(refreshUI, true)
+            end
+        end)
+    end)
+end
+
+GENV.CatHub_AutoAuction_Cleanup = function()
+    State.alive = false
+    State.running = false
+    ensureHighIdentity()
+    for _, c in ipairs(State.connections) do
+        pcall(c.Disconnect, c)
+    end
+    table.clear(State.connections)
+    for _, th in ipairs(State.threads) do
+        pcall(task.cancel, th)
+    end
+    table.clear(State.threads)
+    if State.ui and State.ui.sg then
+        pcall(State.ui.sg.Destroy, State.ui.sg)
+    end
+    State.ui = nil
+end
+
+--// Boot Sequence
+-- Wait for live player data (up to 45s on fresh rejoin)
+local bootData = nil
+for _ = 1, 90 do
+    bootData = getData()
+    if bootData then break end
+    task.wait(0.5)
+end
+
+loadConfigFromDisk()
+if bootData then
+    refreshInventoryAndRelist(bootData)
+end
+
+buildGui()
+refreshUI(true)
+task.spawn(function()
+    refreshGlobalTotal(true)
+    if State.alive and not State.minimized then
+        pcall(refreshUI, false)
+    end
+end)
+
+-- Thread 1: Continuous Auto Auction Loop
+table.insert(State.threads, task.spawn(function()
+    while State.alive do
+        if State.running then
+            local ok, err = pcall(stepAutoAuction)
+            if not ok then
+                pushLog("Loi loop: " .. tostring(err), COLORS.red)
+            end
+            if not State.minimized then
+                pcall(refreshUI, true)
+            end
+        end
+        task.wait(math.clamp(tonumber(Settings.checkInterval) or 5, 3, 60))
+    end
+end))
+
+-- Thread 2: 1-second Countdown & HUD Ticker
+table.insert(State.threads, task.spawn(function()
+    while State.alive do
+        task.wait(1)
+        if not State.minimized then
+            pcall(refreshUI, false)
+        end
+    end
+end))
+
+print(string.format("[CatHub AutoAuction] Loaded! Acc=%s | Items=%d | AutoRunning=%s | RejoinSaved=%s",
+    LP.Name, #State.items, tostring(State.running), tostring(State.savedAutoRunning)))
+]===]
+
+local _CATHUB_BOOT_TAIL = [[
+local _fn, _err = loadstring(_CATHUB_AUCTION_SRC, "@CatHub_AutoAuction")
+if not _fn then
+    warn("[CatHub AutoAuction] Compile error:", _err)
+    return
+end
+_fn(_CATHUB_AUCTION_SRC, _CATHUB_BOOT_TAIL)
+]]
+
+local _fn, _err = loadstring(_CATHUB_AUCTION_SRC, "@CatHub_AutoAuction")
+if not _fn then
+    warn("[CatHub AutoAuction] Compile error:", _err)
+    return
+end
+_fn(_CATHUB_AUCTION_SRC, _CATHUB_BOOT_TAIL)
