@@ -202,7 +202,8 @@ local Settings = {
     autoRelistUnsold = true,   -- Re-select returned unsold items automatically
     autoAntiAfk      = true,   -- Prevent 20m AFK kick
     reserveGems      = 0,      -- Keep at least this many gems (never spend fee below reserve)
-    checkInterval    = 5,      -- Seconds between loop checks (mine poll stays >= 12s)
+    checkInterval    = 3,      -- Idle loop interval (2..60s); retry loop sleeps only remaining retryDelay!
+    retryDelay       = 2.2,    -- Min start-to-start retry delay when AH is full (server ListGap = 2.0s!)
 }
 
 local State = {
@@ -656,6 +657,7 @@ local function saveConfigToDisk()
         autoAntiAfk      = Settings.autoAntiAfk,
         reserveGems      = Settings.reserveGems,
         checkInterval    = Settings.checkInterval,
+        retryDelay       = Settings.retryDelay,
         selectAll        = {
             All  = State.selectAll.All == true,
             Pet  = State.selectAll.Pet == true,
@@ -728,7 +730,10 @@ local function loadConfigFromDisk()
         Settings.reserveGems = math.max(0, math.floor(tonumber(cfg.reserveGems)))
     end
     if tonumber(cfg.checkInterval) then
-        Settings.checkInterval = math.clamp(math.floor(tonumber(cfg.checkInterval)), 3, 60)
+        Settings.checkInterval = math.clamp(math.floor(tonumber(cfg.checkInterval)), 2, 60)
+    end
+    if tonumber(cfg.retryDelay) then
+        Settings.retryDelay = math.clamp(math.floor(tonumber(cfg.retryDelay) * 10 + 0.5) / 10, 2.2, 60)
     end
 
     if type(cfg.selectAll) == "table" then
@@ -1014,15 +1019,15 @@ local function stepAutoAuction()
         return
     end
 
-    -- 5b. Calm backoff when global Auction House server (2,000 cap across 50 shards) returned "full"
+    -- 5b. Fast retry timer when global Auction House server (2,000 cap across 50 shards) returned "full"
     if nowClk < State.retryAfter then
-        local leftSec = math.max(1, math.ceil(State.retryAfter - nowClk))
-        State.statusLine = string.format("%s — tu thu lai sau %ds (khong mat phi)", State.retryReason or "AH server dang day", leftSec)
+        local leftSec = math.max(0.1, State.retryAfter - nowClk)
+        State.statusLine = string.format("%s — thu lai sau %.1fs (lan #%d)", State.retryReason or "AH server dang day", leftSec, State.fullStreak)
         return
     end
 
-    -- 6. Respect minimum gap between list calls (Auction.ListGap = 2s)
-    if nowClk - State.lastListAt < 3.5 then
+    -- 6. Respect measured server rate limit (Auction.ListGap = 2.0s start-to-start; 2.15s clears jitter)
+    if nowClk - State.lastListAt < 2.15 then
         return
     end
 
@@ -1133,24 +1138,31 @@ local function stepAutoAuction()
         end
 
         if string.find(errLow, "full", 1, true) then
-            -- Global Auction House shard (40/40) or 2,000 global cap is full — NOT our personal 1/1 slot!
+            -- Global Auction House shard (40/40) is full — NOT our personal 1/1 slot!
+            -- Server enforces Auction.ListGap = 2.0s from START of previous list call.
+            -- Compute next retry from State.lastListAt so round-trip time counts toward the 2.2s gap!
             State.fullStreak += 1
-            local gTotal = refreshGlobalTotal(true)
+            -- Refresh global AH total asynchronously (zero blocking latency added to retry!)
+            task.spawn(refreshGlobalTotal, false)
             local gCap = tonumber(Auction.Cap) or 2000
-            local waitSec
-            if gTotal and gTotal >= gCap - 10 then
-                waitSec = 25
-            else
-                waitSec = math.min(25, 10 + (State.fullStreak - 1) * 5)
-            end
-            State.retryAfter = os.clock() + waitSec
-            State.retryReason = gTotal
-                and string.format("AH server day (%s/%s)", fmtCommas(gTotal), fmtCommas(gCap))
+            local targetGap = math.clamp(tonumber(Settings.retryDelay) or 2.2, 2.2, 60)
+            local nowAfter = os.clock()
+            -- Keep >= 0.4s floor after return so RE_Data syncs cleanly before next attempt
+            local nextAt = math.max(nowAfter + 0.4, State.lastListAt + targetGap)
+            local waitRem = math.max(0.4, nextAt - nowAfter)
+            State.retryAfter = nextAt
+            State.retryReason = State.globalTotal
+                and string.format("AH server day (%s/%s)", fmtCommas(State.globalTotal), fmtCommas(gCap))
                 or "AH server toan game dang day"
-            local logMsg = string.format("%s — server tu hoan tra %s (khong mat phi), thu lai sau %ds",
-                State.retryReason, chosen.name, waitSec)
-            State.statusLine = string.format("%s — tu thu lai sau %ds (khong mat phi)", State.retryReason, waitSec)
+            local logMsg = string.format("%s — tra %s (#%d), thu lai sau %.1fs",
+                State.retryReason, chosen.name, State.fullStreak, waitRem)
+            State.statusLine = string.format("%s — thu lai sau %.1fs (lan #%d)", State.retryReason, waitRem, State.fullStreak)
             pushLog(logMsg, Color3.fromRGB(255, 185, 75))
+        elseif string.find(errLow, "wait", 1, true) then
+            -- Minor clock jitter against server ListGap (2.0s) — retry in 1.0s
+            State.retryAfter = os.clock() + 1.0
+            State.retryReason = "Server rate-limit (2s)"
+            State.statusLine = "Server yeu cau cho — thu lai sau 1.0s..."
         elseif string.find(errLow, "slot", 1, true) or string.find(errLow, "already", 1, true) then
             -- Personal slot is actually occupied — sync "mine" and lock until slot clears
             State.pendingListUntil = os.clock() + 12
@@ -1159,7 +1171,7 @@ local function stepAutoAuction()
             State.statusLine = "Slot cua ban dang co phien dau gia — dang dong bo..."
             pushLog("Slot dang ban (" .. errMsg .. ") — dang dong bo lai slot!", Color3.fromRGB(255, 195, 85))
         else
-            State.retryAfter = os.clock() + 8
+            State.retryAfter = os.clock() + 5
             State.retryReason = "Loi list: " .. errMsg
             State.statusLine = "List that bai: " .. errMsg
             pushLog("List loi [" .. chosen.name .. "]: " .. errMsg, Color3.fromRGB(255, 105, 105))
@@ -2105,17 +2117,17 @@ local function buildGui()
     end)
 
     mkLbl(autoCard, {
-        Text = "Giu toi thieu Gems:",
+        Text = "Giu Gems:",
         TextSize = 11,
         TextColor3 = COLORS.textDim,
-        Size = UDim2.fromOffset(122, 28),
+        Size = UDim2.fromOffset(66, 28),
         Position = UDim2.fromOffset(10, 68),
         ZIndex = 14,
     })
 
     local resWrap = Instance.new("Frame")
-    resWrap.Size = UDim2.fromOffset(145, 28)
-    resWrap.Position = UDim2.fromOffset(134, 68)
+    resWrap.Size = UDim2.fromOffset(116, 28)
+    resWrap.Position = UDim2.fromOffset(78, 68)
     resWrap.BackgroundColor3 = COLORS.inputBg
     resWrap.ZIndex = 14
     resWrap.Parent = autoCard
@@ -2141,17 +2153,17 @@ local function buildGui()
     end)
 
     mkLbl(autoCard, {
-        Text = "Check moi (giay):",
+        Text = "Check (s):",
         TextSize = 11,
         TextColor3 = COLORS.textDim,
-        Size = UDim2.fromOffset(115, 28),
-        Position = UDim2.fromOffset(298, 68),
+        Size = UDim2.fromOffset(66, 28),
+        Position = UDim2.fromOffset(206, 68),
         ZIndex = 14,
     })
 
     local intWrap = Instance.new("Frame")
-    intWrap.Size = UDim2.fromOffset(64, 28)
-    intWrap.Position = UDim2.fromOffset(416, 68)
+    intWrap.Size = UDim2.fromOffset(54, 28)
+    intWrap.Position = UDim2.fromOffset(274, 68)
     intWrap.BackgroundColor3 = COLORS.inputBg
     intWrap.ZIndex = 14
     intWrap.Parent = autoCard
@@ -2169,10 +2181,55 @@ local function buildGui()
     intBox.ZIndex = 15
     intBox.Parent = intWrap
     addConn(intBox.FocusLost, function()
-        local n = tonumber(string.gsub(intBox.Text, "%D", "")) or 5
-        Settings.checkInterval = math.clamp(math.floor(n), 3, 60)
+        local n = tonumber(string.gsub(intBox.Text, "%D", "")) or 3
+        Settings.checkInterval = math.clamp(math.floor(n), 2, 60)
         intBox.Text = tostring(Settings.checkInterval)
     end)
+
+    mkLbl(autoCard, {
+        Text = "Retry day (s):",
+        TextSize = 11,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(88, 28),
+        Position = UDim2.fromOffset(340, 68),
+        ZIndex = 14,
+    })
+
+    local retryWrap = Instance.new("Frame")
+    retryWrap.Size = UDim2.fromOffset(58, 28)
+    retryWrap.Position = UDim2.fromOffset(430, 68)
+    retryWrap.BackgroundColor3 = COLORS.inputBg
+    retryWrap.ZIndex = 14
+    retryWrap.Parent = autoCard
+    mkCorner(retryWrap, 6)
+    mkStroke(retryWrap, COLORS.gold, 1)
+
+    local retryBox = Instance.new("TextBox")
+    retryBox.Name = "RetryDelayBox"
+    retryBox.Size = UDim2.fromScale(1, 1)
+    retryBox.BackgroundTransparency = 1
+    retryBox.Font = Enum.Font.GothamBold
+    retryBox.TextSize = 12
+    retryBox.TextColor3 = COLORS.gold
+    retryBox.Text = string.format("%.1f", Settings.retryDelay)
+    retryBox.ClearTextOnFocus = false
+    retryBox.ZIndex = 15
+    retryBox.Parent = retryWrap
+    addConn(retryBox.FocusLost, function()
+        local cleaned = string.gsub(retryBox.Text, "[^%d%.]", "")
+        local n = tonumber(cleaned) or 2.2
+        Settings.retryDelay = math.clamp(math.floor(n * 10 + 0.5) / 10, 2.2, 60)
+        retryBox.Text = string.format("%.1f", Settings.retryDelay)
+    end)
+
+    mkLbl(autoCard, {
+        Text = "(Min: 2.2s)",
+        TextSize = 10,
+        TextColor3 = COLORS.textDim,
+        Size = UDim2.fromOffset(108, 28),
+        Position = UDim2.fromOffset(496, 68),
+        ZIndex = 14,
+    })
 
     local settingSpacer = Instance.new("Frame")
     settingSpacer.Size = UDim2.new(1, 0, 0, 12)
@@ -2325,6 +2382,7 @@ local function buildGui()
         qtyBox          = qtyBox,
         resBox          = resBox,
         intBox          = intBox,
+        retryBox        = retryBox,
         hourBtns        = hourBtns,
         btnQtyMax       = btnQtyMax,
         btnSuggestMode  = btnSuggestMode,
@@ -2595,8 +2653,8 @@ refreshUI = function(rebuildRows)
         ui.lblInfoBot.Text = string.format("Dang xac nhan phien dau gia voi server (%ds)...", math.max(1, math.ceil(State.pendingListUntil - nowClk)))
         ui.btnCancelActive.Visible = false
     elseif State.running and nowClk < State.retryAfter then
-        ui.lblInfoBot.Text = string.format("%s — tu thu lai sau %ds (khong mat phi)",
-            State.retryReason or "AH server dang day", math.max(1, math.ceil(State.retryAfter - nowClk)))
+        ui.lblInfoBot.Text = string.format("%s — thu lai sau %.1fs (lan #%d)",
+            State.retryReason or "AH server dang day", math.max(0.1, State.retryAfter - nowClk), State.fullStreak)
         ui.btnCancelActive.Visible = false
     else
         ui.lblInfoBot.Text = State.statusLine
@@ -2623,6 +2681,7 @@ refreshUI = function(rebuildRows)
     if not ui.qtyBox:IsFocused() then ui.qtyBox.Text = Settings.stackQtyMax and "MAX" or tostring(Settings.stackQty) end
     if not ui.resBox:IsFocused() then ui.resBox.Text = tostring(Settings.reserveGems) end
     if not ui.intBox:IsFocused() then ui.intBox.Text = tostring(Settings.checkInterval) end
+    if ui.retryBox and not ui.retryBox:IsFocused() then ui.retryBox.Text = string.format("%.1f", Settings.retryDelay) end
 
     ui.btnQtyMax.BackgroundColor3 = Settings.stackQtyMax and COLORS.greenDark or Color3.fromRGB(40, 74, 140)
     ui.btnSuggestMode.Text = Settings.useSuggestedMin and "AUTO MIN GOI Y: ON" or "AUTO MIN GOI Y: OFF"
@@ -2769,9 +2828,10 @@ task.spawn(function()
     end
 end)
 
--- Thread 1: Continuous Auto Auction Loop
+-- Thread 1: Continuous Auto Auction Loop (dynamic sleep: wakes right on retryAfter when AH is full!)
 table.insert(State.threads, task.spawn(function()
     while State.alive do
+        local sleepSec = math.clamp(tonumber(Settings.checkInterval) or 3, 2, 60)
         if State.running then
             local ok, err = pcall(stepAutoAuction)
             if not ok then
@@ -2780,8 +2840,16 @@ table.insert(State.threads, task.spawn(function()
             if not State.minimized then
                 pcall(refreshUI, true)
             end
+            local nowC = os.clock()
+            if State.retryAfter > nowC then
+                sleepSec = math.clamp(State.retryAfter - nowC + 0.05, 0.2, sleepSec)
+            elseif State.pendingListUntil > nowC then
+                sleepSec = math.min(sleepSec, 1.5)
+            end
+        else
+            sleepSec = 1.0
         end
-        task.wait(math.clamp(tonumber(Settings.checkInterval) or 5, 3, 60))
+        task.wait(sleepSec)
     end
 end))
 
