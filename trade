@@ -1,0 +1,4785 @@
+--[[
+    ====================================================================
+      CAT HUB  |  AUTO TRADE PRO  (ANIME PIXEL LEGENDS)
+    ====================================================================
+      Target Game : Huyền thoại pixel anime / Anime Pixel Legends
+                    (PlaceId 127888232241302, verified on PlaceVersion 898)
+      Remotes     : ReplicatedStorage.Remotes.Trade   (RemoteFunction)
+                    ReplicatedStorage.Remotes.TradeEv (RemoteEvent)
+      Modules     : Shared.Defs, Shared.Meta, Shared.Equip, Shared.Pets,
+                    Client.UI, Client.TradeUI
+      Sections    :
+        1. Auto Bulk (Pet / Gear): chọn loại + nhập tổng số lượng yêu cầu,
+           tự động mời trade -> bỏ tối đa 8 con/cái mỗi lượt -> Ready liên tục
+           cho đến khi xác minh đủ số lượng yêu cầu.
+        2. 4 Tabs quản lý: Hero | Pet | Gear | Egg
+           - Hero & Egg: hỗ trợ custom số lượng từng item (stack).
+           - Pet & Gear: tối đa 8 con/cái mỗi lượt trade.
+           - Chặn tuyệt đối mọi item đang KHÓA (.lk / bound) hoặc ĐANG MANG
+             (d.petId / Meta.Wearer / smithPending) ở cả UI lẫn trước khi gửi remote.
+        3. Verification Status Panel (luôn hiển thị):
+           - Xác minh thực tế số lượng đã rời túi sau mỗi lượt (không đếm ảo).
+           - Phát hiện full túi đối phương / hủy / từ chối / thoát server / timeout /
+             lỗi server ở mọi bước (ask / add / ready / TradeEv.failed / closed),
+             dừng ngay lập tức để chống bug và báo rõ nguyên nhân + số đã trade.
+    ====================================================================
+]]
+
+--// Re-execution cleanup guard
+local GENV = (type(getgenv) == "function" and getgenv()) or _G
+if type(GENV.CatHub_AutoTrade_Cleanup) == "function" then
+    pcall(GENV.CatHub_AutoTrade_Cleanup)
+end
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
+local CoreGui           = game:GetService("CoreGui")
+local VirtualUser       = nil
+pcall(function() VirtualUser = game:GetService("VirtualUser") end)
+
+local LP = Players.LocalPlayer
+while not LP do
+    task.wait(0.1)
+    LP = Players.LocalPlayer
+end
+
+--// Safe thread-identity helper (identity 2 for game require(), identity 8 for GUI/CoreGui)
+local _getId = getthreadidentity
+local _setId = setthreadidentity
+local _idBusy = false
+
+local function ensureHighIdentity()
+    if type(_setId) == "function" then
+        pcall(_setId, 8)
+    end
+end
+
+local function asGameThread(fn, ...)
+    if type(_getId) == "function" and type(_setId) == "function" then
+        local t0 = os.clock()
+        while _idBusy and (os.clock() - t0 < 0.35) do
+            task.wait()
+        end
+        _idBusy = true
+        local prev = _getId()
+        _setId(2)
+        local ok, r1, r2, r3, r4 = pcall(fn, ...)
+        _setId(prev)
+        _idBusy = false
+        return ok, r1, r2, r3, r4
+    end
+    return pcall(fn, ...)
+end
+
+--// Game modules & remotes (verified on PlaceId 127888232241302, PlaceVersion 898)
+local SharedFolder  = ReplicatedStorage:WaitForChild("Shared", 25)
+local ClientFolder  = ReplicatedStorage:WaitForChild("Client", 25)
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 25)
+if not (SharedFolder and ClientFolder and RemotesFolder) then
+    warn("[CatHub AutoTrade] Khong tim thay Shared/Client/Remotes — dung script.")
+    return
+end
+
+local RF_Trade   = RemotesFolder:WaitForChild("Trade", 15)
+local RE_TradeEv = RemotesFolder:WaitForChild("TradeEv", 15)
+if not (RF_Trade and RE_TradeEv) then
+    warn("[CatHub AutoTrade] Khong tim thay Remotes.Trade / TradeEv — dung script.")
+    return
+end
+
+local function safeReq(parent, name)
+    local inst = parent and parent:FindFirstChild(name)
+    if not inst then return nil end
+    local ok, mod = asGameThread(require, inst)
+    return ok and mod or nil
+end
+
+local Defs   = safeReq(SharedFolder, "Defs")
+local Meta   = safeReq(SharedFolder, "Meta")
+local Equip  = safeReq(SharedFolder, "Equip")
+local Pets   = safeReq(SharedFolder, "Pets")
+local GameUI = safeReq(ClientFolder, "UI")
+
+if not (Defs and Meta and Pets and GameUI) then
+    warn("[CatHub AutoTrade] Thieu module game (Defs/Meta/Pets/UI) — dung script.")
+    return
+end
+
+local MAX_SLOTS_PER_TRADE = 8
+
+local function getData()
+    if GameUI and type(GameUI.Data) == "function" then
+        local ok, d = pcall(GameUI.Data)
+        if ok and type(d) == "table" then
+            return d
+        end
+    end
+    return nil
+end
+
+local function fmtCommas(n)
+    n = math.floor(tonumber(n) or 0)
+    local s = tostring(n)
+    local sign = ""
+    if s:sub(1, 1) == "-" then
+        sign = "-"
+        s = s:sub(2)
+    end
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    if out:sub(1, 1) == "," then out = out:sub(2) end
+    return sign .. out
+end
+
+--====================================================================
+--  STATE & SETTINGS
+--====================================================================
+local Settings = {
+    autoAcceptTrade      = false,  -- CHỈ khi BẬT mới tự bấm READY/Accept trong Auto Trade / Trade / Add In Trade!
+    autoReadyReceiver    = false,  -- Khi BẬT: có người gửi trade tới -> tự động NHẬN (yes) VÀ tự động bấm READY!
+    onlySelectedPartner  = false,  -- Nếu bật: Ready nhận trade chỉ nhận từ đối phương đang chọn (mặc định nhận mọi người)
+    autoDismissDonePopup = true,   -- Auto-close in-game "TradeDone" popup between rounds
+    showBlockedPreview   = false,  -- Show locked/equipped items dimmed & disabled in tabs
+    showExtraStacksInEgg = true,   -- Also list tradeable Loot Bags / Tokens / Keys / Vouchers / Pet Skins in Egg tab
+    roundDelay           = 1.25,   -- Cooldown between rounds (seconds)
+    addStepDelay         = 0.14,   -- Delay between individual "add" invokes (seconds)
+    inviteTimeout        = 35,     -- Max seconds waiting for partner to accept invite
+    readyTimeout         = 60,     -- Max seconds waiting for Ready & complete
+    antiAfk              = true,
+}
+
+local BulkConfig = {
+    mode         = "Pet",    -- "Pet" | "Gear"
+    targetQty    = 8,        -- Total items requested across rounds (8 per round)
+    tierFilter   = "BCD",    -- "BCD" (TIER B/C/D) | "BCDA" (TIER B/C/D/A) | "SX" (TIER S/X)
+    rarityExact  = 0,        -- 0 = ALL, or exact rarity number
+    itemKey      = nil,      -- nil = ALL items, or exact gearType (e.g. "eq_gl_staff") / petKey (e.g. "pet_bj_ten")
+    itemName     = "",       -- Display name of selected item in dropdown
+    dropFilter   = "ALL",    -- "ALL" | "DIVINE" | "SECRET" | "OTHER" inside BulkItemDrop
+    skipShiny    = false,    -- Pet filter: skip Shiny pets
+    skipStarred  = false,    -- Pet filter: skip Pets with stars > 0
+    skipUpgraded = false,    -- Gear filter: skip Gear with level > 0
+}
+
+local HIGH_TIERS = { X = true, S = true, A = true }
+local TIER_RANK  = { X = 6, S = 5, A = 4, B = 3, C = 2, D = 1 }
+
+local function matchesTierFilter(gradeId, filterMode)
+    local g = tostring(gradeId or "D")
+    if filterMode == "BCD" then
+        return (g ~= "A" and g ~= "S" and g ~= "X")
+    elseif filterMode == "BCDA" then
+        return (g ~= "S" and g ~= "X")
+    elseif filterMode == "SX" then
+        return (g == "S" or g == "X")
+    end
+    return true
+end
+
+local State = {
+    alive            = true,
+    minimized        = false,
+    visible          = true,
+    activeTab        = "Bulk",  -- "Bulk" | "Hero" | "Pet" | "Gear" | "Egg" | "Log"
+    dropdownOpen     = false,
+    bulkDropOpen     = false,
+    addingInTrade    = false,
+
+    -- Partner selection
+    partnerId        = nil,
+    partnerName      = nil,
+    serverPlayers    = {},      -- { { id, name, level, busy, locked }, ... }
+    partnerSearch    = "",
+
+    -- Per-tab filters & selections
+    searchByTab      = { Hero = "", Pet = "", Gear = "", Egg = "" },
+    rarityByTab      = { Hero = "ALL", Pet = "ALL", Gear = "ALL", Egg = "ALL" },
+    tierViewByTab    = { Hero = "ALL", Pet = "ALL", Gear = "ALL", Egg = "ALL" }, -- "ALL" | "COMMON" | "HIGH"
+    selected         = {
+        Hero = {}, -- [stackKey] = true
+        Pet  = {}, -- [petId or grpKey] = true
+        Gear = {}, -- [gearId or grpKey] = true
+        Egg  = {}, -- [stackKey] = true
+    },
+    customQty        = {}, -- [stackKey] = number (Hero & Egg only!)
+
+    -- Live inventory cache
+    inv              = {
+        Hero = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0, bound = 0 } },
+        Pet  = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0 } },
+        Gear = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0, reforge = 0, lowRarity = 0 } },
+        Egg  = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, bound = 0 } },
+    },
+    lastInvSig       = "",
+
+    -- Live Trade Session tracked from TradeEv
+    session          = {
+        active      = false,
+        partner     = nil,
+        you         = { gear = {}, pets = {}, chars = {}, eggs = {} },
+        them        = { gear = {}, pets = {}, chars = {}, eggs = {} },
+        youReady    = false,
+        themReady   = false,
+        countdown   = nil,
+        changed     = false,
+        lastEv      = nil,
+        lastEvMsg   = nil,
+        lastEvAt    = 0,
+        seq         = 0,
+        failedLatch = false, -- Unlosable latch so subsequent "update"/"closed" NEVER masks a "failed" error!
+        failedMsg   = nil,
+    },
+
+    -- Active Runner & Verification Status
+    running          = false,
+    runToken         = 0,
+    runMode          = "IDLE",   -- "IDLE" | "BULK_PET" | "BULK_GEAR" | "QUEUE"
+    runUnitLabel     = "Item",   -- "Pet" | "Gear" | "Hero" | "Egg" | "Item"
+    statusPhase      = "READY",  -- "READY" | "RUNNING" | "INVITING" | "ADDING" | "WAITING" | "DONE" | "ERROR" | "STOPPED"
+    statusBadge      = "SẴN SÀNG",
+    statusHeadline   = "Chọn đối phương và vật phẩm hoặc mục Auto Bulk để bắt đầu.",
+    errorDetail      = nil,      -- Non-nil when stopped due to error / full bag / bug
+    errorCode        = nil,
+
+    verifiedTraded   = 0,        -- Verified count actually moved out of bag
+    targetTotal      = 0,        -- Requested total count
+    roundsDone       = 0,
+    roundsExpected   = 0,
+    currentRound     = 0,
+    currentBatchSize  = 0,
+    currentBatchAdded = 0,
+    currentBatchSlots = 0,
+    startedAt        = 0,
+
+    logs             = {},
+    connections      = {},
+    threads          = {},
+    ui               = nil,
+}
+
+-- Forward declarations for UI refresh hooks
+local refreshAllUI = function() end
+local refreshStatusCard = function() end
+local refreshLogUI = function() end
+local showToast = function(_msg, _col) end
+
+local function addConn(sig, fn)
+    if not sig then return nil end
+    local ok, c = pcall(sig.Connect, sig, fn)
+    if ok and c then
+        table.insert(State.connections, c)
+        return c
+    end
+    return nil
+end
+
+local function pushLog(msg, level)
+    local stamp = os.date("%H:%M:%S")
+    local col = Color3.fromRGB(206, 214, 238)
+    if level == "ok" then
+        col = Color3.fromRGB(64, 236, 165)
+    elseif level == "warn" then
+        col = Color3.fromRGB(255, 194, 84)
+    elseif level == "err" then
+        col = Color3.fromRGB(255, 102, 118)
+    elseif level == "info" then
+        col = Color3.fromRGB(108, 212, 255)
+    end
+    table.insert(State.logs, 1, {
+        text  = string.format("[%s] %s", stamp, tostring(msg)),
+        color = col,
+        level = level or "plain",
+    })
+    while #State.logs > 100 do
+        table.remove(State.logs)
+    end
+    refreshLogUI()
+end
+
+--====================================================================
+--  REMOTE WRAPPERS & ERROR CLASSIFICATION
+--====================================================================
+local function invokeTrade(...)
+    local args = table.pack(...)
+    local ok, res = pcall(function()
+        return RF_Trade:InvokeServer(table.unpack(args, 1, args.n))
+    end)
+    if not ok then
+        return nil, "Lỗi gọi remote Trade: " .. tostring(res)
+    end
+    if type(res) ~= "table" then
+        return nil, "Server trả về dữ liệu bất thường (" .. tostring(res) .. ")"
+    end
+    return res, res.msg
+end
+
+local function dismissGamePopup(name)
+    local pg = LP:FindFirstChild("PlayerGui")
+    local rb = pg and pg:FindFirstChild("RollBrawl")
+    local hud = rb and rb:FindFirstChild("HUD")
+    if not hud then return end
+    for _, child in ipairs(hud:GetChildren()) do
+        if child.Name == name then
+            pcall(function() child:Destroy() end)
+        end
+    end
+end
+
+local function classifyTradeError(rawMsg)
+    local msg = tostring(rawMsg or "")
+    local low = string.lower(msg)
+
+    -- 1. Offer slot full (8 slots reached in current trade window)
+    if (low:find("offer", 1, true) or low:find("trade", 1, true) or low:find("slot", 1, true))
+        and (low:find("8", 1, true) or low:find("max", 1, true) or low:find("limit", 1, true) or low:find("full", 1, true))
+        and not (low:find("bag", 1, true) or low:find("storage", 1, true) or low:find("inventory", 1, true) or low:find("pet", 1, true) or low:find("gear", 1, true) or low:find("partner", 1, true) or low:find("their", 1, true) or low:find("room", 1, true))
+    then
+        return {
+            code  = "OFFER_SLOTS_FULL",
+            label = "ĐỦ 8 SLOT TRONG LƯỢT NÀY",
+            fatal = false,
+            msg   = msg,
+        }
+    end
+
+    -- 2. Partner or self bag/storage full (CRITICAL requirement: stop immediately & report!)
+    if low:find("full", 1, true)
+        or low:find("room", 1, true)
+        or low:find("space", 1, true)
+        or low:find("storage", 1, true)
+        or low:find("bag", 1, true)
+        or low:find("capacity", 1, true)
+        or low:find("cap", 1, true)
+        or low:find("too many", 1, true)
+        or low:find("can't hold", 1, true)
+        or low:find("cannot hold", 1, true)
+        or low:find("no more", 1, true)
+    then
+        return {
+            code  = "BAG_FULL",
+            label = "FULL ĐỒ / ĐẦY TÚI",
+            fatal = true,
+            msg   = msg,
+        }
+    end
+
+    -- 3. Item-level lock / equip / reforge / missing (skip single item safely)
+    if low:find("lock", 1, true)
+        or low:find("unequip", 1, true)
+        or low:find("take it off", 1, true)
+        or low:find("worn", 1, true)
+        or low:find("equip", 1, true)
+        or low:find("reforge", 1, true)
+        or low:find("don't have", 1, true)
+        or low:find("already in", 1, true)
+    then
+        return {
+            code  = "ITEM_BLOCKED",
+            label = "ITEM BỊ KHÓA / ĐANG MANG",
+            fatal = false,
+            msg   = msg,
+        }
+    end
+
+    -- 4. Trade blocked / region / verify / partner disabled trades
+    if low:find("verify", 1, true)
+        or low:find("region", 1, true)
+        or low:find("turned off", 1, true)
+        or low:find("disabled", 1, true)
+        or low:find("not accepting", 1, true)
+        or low:find("can't trade", 1, true)
+        or low:find("level", 1, true)
+    then
+        return {
+            code  = "TRADE_BLOCKED",
+            label = "ĐỐI PHƯƠNG TẮT / CHẶN TRADE",
+            fatal = true,
+            msg   = msg,
+        }
+    end
+
+    -- 5. Partner left or busy
+    if low:find("left", 1, true) or low:find("not in", 1, true) or low:find("offline", 1, true) then
+        return {
+            code  = "PARTNER_LEFT",
+            label = "ĐỐI PHƯƠNG ĐÃ RỜI SERVER",
+            fatal = true,
+            msg   = msg,
+        }
+    end
+
+    -- 6. Default: stop to prevent bug loops
+    return {
+        code  = "TRADE_ERROR",
+        label = "LỖI TRADE TỪ SERVER",
+        fatal = true,
+        msg   = msg ~= "" and msg or "Lỗi không xác định từ server",
+    }
+end
+
+--====================================================================
+--  STRICT ITEM VALIDATION & INVENTORY SCANNER (HERO / PET / GEAR / EGG)
+--====================================================================
+local PET_RARITY_NAMES = {
+    [1] = "Common",
+    [2] = "Rare",
+    [3] = "Epic",
+    [4] = "Mythic",
+    [5] = "Secret",
+    [6] = "Divine",
+}
+
+local function getPetRarityName(r)
+    local info = Pets.Rarities and Pets.Rarities[r]
+    if info and info.name then return info.name end
+    return PET_RARITY_NAMES[r] or ("R" .. tostring(r))
+end
+
+local function getPetRarityColor(r)
+    local info = Pets.Rarities and Pets.Rarities[r]
+    if info and info.color then return info.color end
+    return Color3.fromRGB(165, 195, 255)
+end
+
+local function getGearRarityInfo(r)
+    local info = Meta.GearRarities and Meta.GearRarities[r]
+    if info then return info.name, info.color end
+    return "R" .. tostring(r), Color3.fromRGB(210, 218, 240)
+end
+
+-- Strict live checks (used BOTH during UI scan AND immediately before every remote "add" call)
+local function checkPetEligible(d, petId)
+    if type(d) ~= "table" or type(d.petBag) ~= "table" then
+        return false, "MISSING", "Không có dữ liệu Pet"
+    end
+    local p = d.petBag[petId]
+    if type(p) ~= "table" then
+        return false, "MISSING", "Pet không còn trong túi"
+    end
+    if not Pets.Def(p.k) then
+        return false, "INVALID", "Pet không hợp lệ"
+    end
+    if petId == d.petId then
+        return false, "EQUIPPED", "Đang mang"
+    end
+    if p.lk == true then
+        return false, "LOCKED", "Đang khóa"
+    end
+    return true, nil, nil
+end
+
+local function checkGearEligible(d, gearId)
+    if type(d) ~= "table" or type(d.gear) ~= "table" then
+        return false, "MISSING", "Không có dữ liệu Gear"
+    end
+    local g = d.gear[gearId]
+    if type(g) ~= "table" then
+        return false, "MISSING", "Gear không còn trong túi"
+    end
+    if not Meta.GearTradeable(g) then
+        return false, "LOW_RARITY", "Dưới Legendary (không trade được)"
+    end
+    if Meta.Wearer(d, gearId) ~= nil then
+        return false, "EQUIPPED", "Đang mang"
+    end
+    if g.lk == true then
+        return false, "LOCKED", "Đang khóa"
+    end
+    if type(d.smithPending) == "table" and d.smithPending.id == gearId then
+        return false, "REFORGE", "Đang Reforge"
+    end
+    return true, nil, nil
+end
+
+local function isCharEquippedInAnyTeam(d, charId)
+    if not charId or type(d) ~= "table" then return false end
+    if type(d.team) == "table" then
+        for _, cid in ipairs(d.team) do
+            if cid == charId then return true end
+        end
+    end
+    if type(d.teams) == "table" then
+        for _, tm in ipairs(d.teams) do
+            if type(tm) == "table" then
+                for _, cid in ipairs(tm) do
+                    if cid == charId then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function checkStackEligible(d, stackKey)
+    if type(d) ~= "table" then
+        return false, 0, "MISSING", "Không có dữ liệu"
+    end
+    local st = Pets.Stack and Pets.Stack[stackKey]
+    if type(st) ~= "table" then
+        return false, 0, "INVALID", "Vật phẩm không hợp lệ"
+    end
+    if st.bound == true then
+        return false, 0, "BOUND", "Vật phẩm khóa vĩnh viễn (Bound)"
+    end
+    if st.lk == true then
+        return false, 0, "LOCKED", "Đang khóa"
+    end
+    local have = Pets.Eggs(d, stackKey) or 0
+    if have <= 0 then
+        return false, 0, "EMPTY", "Đã hết số lượng"
+    end
+    return true, have, nil, nil
+end
+
+local function formatGradeBreakdown(counts)
+    local parts = {}
+    for _, g in ipairs({ "B", "C", "D", "F" }) do
+        if (counts[g] or 0) > 0 then
+            table.insert(parts, tostring(counts[g]) .. g)
+        end
+    end
+    for g, n in pairs(counts) do
+        if g ~= "B" and g ~= "C" and g ~= "D" and g ~= "F" and n > 0 then
+            table.insert(parts, tostring(n) .. tostring(g))
+        end
+    end
+    return #parts > 0 and table.concat(parts, " / ") or "B-D"
+end
+
+local function scanInventory()
+    local d = getData()
+    local inv = {
+        Hero = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0, bound = 0 } },
+        Pet  = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0 } },
+        Gear = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, locked = 0, equipped = 0, reforge = 0, lowRarity = 0 } },
+        Egg  = { eligible = {}, rawEligible = {}, blocked = {}, stats = { eligible = 0, highTier = 0, grouped = 0, bound = 0 } },
+    }
+    if type(d) ~= "table" then
+        State.inv = inv
+        return inv, false
+    end
+
+    -- 1. HERO & EGG (from Pets.Stacks — both support custom quantity via "add", "egg", key, qty)
+    for _, st in ipairs(Pets.Stacks or {}) do
+        local have = Pets.Eggs(d, st.key) or 0
+        if have > 0 then
+            local isHeroStack = (st.char ~= nil) or (st.fskin ~= nil)
+            local isEgg = (Pets.EggKind and Pets.EggKind[st.key] ~= nil)
+
+            if isHeroStack then
+                local isBound = (st.bound == true)
+                local isLocked = (st.lk == true)
+                local isDivine = st.char and ((type(Defs.IsDivine) == "function" and Defs.IsDivine(st.char)) or st.char == "soulking") or false
+                local isSecret = st.char and (type(Defs.IsSecret) == "function" and Defs.IsSecret(st.char)) or false
+                local formObj = st.char and Defs.Form and Defs.Form(st.char, true) or nil
+                local displayName = (formObj and formObj.name) or st.name or st.key
+                local rTag = st.fskin and "FIGHTER SKIN" or (isDivine and "DIVINE HERO" or (isSecret and "SECRET HERO" or "HERO ITEM"))
+                local tierBadge = st.fskin and "SKIN" or (isDivine and "DIVINE" or "SECRET")
+                local tierCol = isDivine and Color3.fromRGB(255, 110, 210) or (st.fskin and Color3.fromRGB(130, 210, 255) or Color3.fromRGB(255, 196, 62))
+                local col = st.color or tierCol
+                local inTeamNote = (st.char and isCharEquippedInAnyTeam(d, st.char)) and " (Đang mang bản chính; kho vẫn trade đc)" or ""
+                local isHighHero = isDivine
+
+                local entry = {
+                    tab        = "Hero",
+                    tradeKind  = "egg",
+                    id         = st.key,
+                    name       = string.upper(tostring(displayName)),
+                    subText    = string.format("%s  •  Có: x%s%s", rTag, fmtCommas(have), inTeamNote),
+                    rarityName = isDivine and "Divine" or (isSecret and "Secret" or "Skin"),
+                    rarityRank = (isDivine and 9000 or (isSecret and 7000 or 5000)) + math.min(999, have),
+                    color      = col,
+                    have       = have,
+                    count      = have,
+                    stackable  = true,
+                    isGroup    = false,
+                    tierBucket = isHighHero and "HIGH" or "COMMON",
+                    tierBadge  = tierBadge,
+                    tierColor  = tierCol,
+                    blocked    = isBound or isLocked,
+                    blockTag   = isBound and "KHÓA BOUND" or (isLocked and "ĐANG KHÓA" or nil),
+                }
+                if entry.blocked then
+                    if isBound then inv.Hero.stats.bound += 1 else inv.Hero.stats.locked += 1 end
+                    table.insert(inv.Hero.blocked, entry)
+                    State.selected.Hero[st.key] = nil
+                else
+                    inv.Hero.stats.eligible += 1
+                    if isHighHero then inv.Hero.stats.highTier += 1 else inv.Hero.stats.grouped += 1 end
+                    if not State.customQty[st.key] then
+                        State.customQty[st.key] = 1
+                    else
+                        State.customQty[st.key] = math.clamp(math.floor(State.customQty[st.key]), 1, have)
+                    end
+                    table.insert(inv.Hero.eligible, entry)
+                    table.insert(inv.Hero.rawEligible, entry)
+                end
+            elseif isEgg or Settings.showExtraStacksInEgg then
+                local isBound = (st.bound == true)
+                local badge = isEgg and "EGG" or (st.voucher and "VOUCHER" or (st.pskin and "PET SKIN" or "ITEM"))
+                local col = st.color or (st.key == "beast" and Color3.fromRGB(255, 96, 76) or Color3.fromRGB(255, 212, 82))
+                local entry = {
+                    tab        = "Egg",
+                    tradeKind  = "egg",
+                    id         = st.key,
+                    name       = string.upper(tostring(st.name or st.key)),
+                    subText    = string.format("%s  •  Có trong túi: x%s", badge, fmtCommas(have)),
+                    rarityName = isEgg and "Egg" or badge,
+                    rarityRank = isEgg and 10 or 5,
+                    color      = col,
+                    have       = have,
+                    count      = have,
+                    isEgg      = isEgg,
+                    stackable  = true,
+                    isGroup    = false,
+                    tierBucket = "COMMON",
+                    tierBadge  = badge,
+                    tierColor  = col,
+                    blocked    = isBound,
+                    blockTag   = isBound and "KHÓA BOUND" or nil,
+                }
+                if entry.blocked then
+                    inv.Egg.stats.bound += 1
+                    table.insert(inv.Egg.blocked, entry)
+                    State.selected.Egg[st.key] = nil
+                else
+                    inv.Egg.stats.eligible += 1
+                    if not State.customQty[st.key] then
+                        State.customQty[st.key] = 1
+                    else
+                        State.customQty[st.key] = math.clamp(math.floor(State.customQty[st.key]), 1, have)
+                    end
+                    table.insert(inv.Egg.eligible, entry)
+                    table.insert(inv.Egg.rawEligible, entry)
+                end
+            end
+        else
+            State.selected.Hero[st.key] = nil
+            State.selected.Egg[st.key] = nil
+        end
+    end
+
+    -- Note equipped Fighters in d.team as blocked preview in Hero tab (Fighters in d.owned can't be traded)
+    if type(d.team) == "table" then
+        local seen = {}
+        for _, cid in ipairs(d.team) do
+            if type(cid) == "string" and cid ~= "" and not seen[cid] then
+                seen[cid] = true
+                local cdef = Defs.Chars and Defs.Chars[cid]
+                if cdef then
+                    inv.Hero.stats.equipped += 1
+                    local f = Defs.Form and Defs.Form(cid, d.evo and d.evo[cid] == true)
+                    local rInfo = Defs.RarityOf and Defs.RarityOf(cid)
+                    table.insert(inv.Hero.blocked, {
+                        tab        = "Hero",
+                        tradeKind  = "none",
+                        id         = "team:" .. cid,
+                        name       = string.upper(tostring((f and f.name) or cdef.name or cid)),
+                        subText    = "HERO ĐANG TRONG TEAM  •  Game không cho trade Fighter đã dùng",
+                        rarityName = (rInfo and rInfo.name) or "Hero",
+                        rarityRank = 1,
+                        color      = (rInfo and rInfo.color) or Color3.fromRGB(160, 175, 210),
+                        have       = 1,
+                        count      = 1,
+                        stackable  = false,
+                        blocked    = true,
+                        blockTag   = "ĐANG MANG",
+                    })
+                end
+            end
+        end
+    end
+
+    -- 2. PETS (Tier X/S/A xếp riêng từng con; Tier B/C/D gom chung theo tên + shiny; luôn chặn khóa & đang mang)
+    local validPetSelectionKeys = {}
+    local petGroups = {}
+
+    for id, pet in pairs(type(d.petBag) == "table" and d.petBag or {}) do
+        local pdef = Pets.Def(pet.k)
+        if pdef then
+            local pr = tonumber(pdef.rarity) or 1
+            local rName = getPetRarityName(pr)
+            local rCol = getPetRarityColor(pr)
+            local stars = tonumber(pet.st) or 0
+            local shiny = (pet.sh ~= nil)
+            local gradeObj = Pets.Grade and Pets.Grade(pet.k, pet.s) or nil
+            local gradeId = gradeObj and tostring(gradeObj.id) or "D"
+            local gradeCol = (gradeObj and gradeObj.color) or Color3.fromRGB(165, 178, 210)
+            local qual = (Pets.Quality and tonumber(Pets.Quality(pet.k, pet.s))) or 0
+            local rollPct = math.floor(qual * 100 + 0.5)
+            local isHigh = (HIGH_TIERS[gradeId] == true)
+            local okElig, reasonCode, reasonTxt = checkPetEligible(d, id)
+            local petName = string.upper(tostring(pdef.name or pet.k))
+
+            local parts = { string.upper(rName), string.format("TIER %s (%d%%)", gradeId, rollPct) }
+            if stars > 0 then table.insert(parts, stars .. " SAO") end
+            if shiny then table.insert(parts, "SHINY") end
+            table.insert(parts, "[" .. tostring(id) .. "]")
+
+            local rawItem = {
+                tab        = "Pet",
+                tradeKind  = "pet",
+                id         = id,
+                petKey     = pet.k,
+                name       = petName,
+                subText    = table.concat(parts, "  •  "),
+                rarityNum  = pr,
+                rarityName = rName,
+                gradeId    = gradeId,
+                gradeRank  = TIER_RANK[gradeId] or 0,
+                rollPct    = rollPct,
+                qual       = qual,
+                isHighTier = isHigh,
+                tierBucket = isHigh and "HIGH" or "COMMON",
+                tierBadge  = gradeId .. " " .. rollPct .. "%",
+                tierColor  = gradeCol,
+                rarityRank = (TIER_RANK[gradeId] or 0) * 100000 + pr * 1000 + stars * 100 + (shiny and 50 or 0) + rollPct,
+                stars      = stars,
+                shiny      = shiny,
+                color      = rCol,
+                have       = 1,
+                count      = 1,
+                stackable  = false,
+                isGroup    = false,
+                blocked    = not okElig,
+                blockCode  = reasonCode,
+                blockTag   = reasonCode == "EQUIPPED" and "ĐANG MANG" or (reasonCode == "LOCKED" and "ĐANG KHÓA" or reasonTxt),
+            }
+
+            if okElig then
+                inv.Pet.stats.eligible += 1
+                table.insert(inv.Pet.rawEligible, rawItem)
+
+                if isHigh then
+                    inv.Pet.stats.highTier += 1
+                    validPetSelectionKeys[id] = true
+                    table.insert(inv.Pet.eligible, rawItem)
+                else
+                    inv.Pet.stats.grouped += 1
+                    local gKey = "grp:pet:" .. tostring(pet.k) .. ":" .. (shiny and "sh" or "nm")
+                    validPetSelectionKeys[gKey] = true
+                    local grp = petGroups[gKey]
+                    if not grp then
+                        grp = {
+                            tab         = "Pet",
+                            tradeKind   = "pet",
+                            id          = gKey,
+                            petKey      = pet.k,
+                            name        = petName .. (shiny and " [SHINY]" or ""),
+                            cleanName   = petName,
+                            rarityNum   = pr,
+                            rarityName  = rName,
+                            shiny       = shiny,
+                            color       = rCol,
+                            isGroup     = true,
+                            isHighTier  = false,
+                            tierBucket  = "COMMON",
+                            tierBadge   = "B-D",
+                            tierColor   = Color3.fromRGB(115, 198, 165),
+                            stackable   = false,
+                            members     = {},
+                            memberIds   = {},
+                            gradeCounts = {},
+                            have        = 0,
+                            count       = 0,
+                        }
+                        petGroups[gKey] = grp
+                    end
+                    table.insert(grp.members, rawItem)
+                    grp.gradeCounts[gradeId] = (grp.gradeCounts[gradeId] or 0) + 1
+                end
+            else
+                if reasonCode == "EQUIPPED" then
+                    inv.Pet.stats.equipped += 1
+                elseif reasonCode == "LOCKED" then
+                    inv.Pet.stats.locked += 1
+                end
+                table.insert(inv.Pet.blocked, rawItem)
+            end
+        end
+    end
+
+    for _, grp in pairs(petGroups) do
+        -- Trade weakest roll / fewest stars first when pulling from grouped B/C/D pool
+        table.sort(grp.members, function(a, b)
+            if a.stars ~= b.stars then return a.stars < b.stars end
+            if a.qual ~= b.qual then return a.qual < b.qual end
+            return tostring(a.id) < tostring(b.id)
+        end)
+        for _, m in ipairs(grp.members) do
+            table.insert(grp.memberIds, m.id)
+        end
+        grp.have = #grp.memberIds
+        grp.count = #grp.memberIds
+        grp.subText = string.format(
+            "%s  •  Gom chung (%s)  •  x%d con (8/lượt)",
+            string.upper(grp.rarityName),
+            formatGradeBreakdown(grp.gradeCounts),
+            grp.count
+        )
+        grp.rarityRank = grp.rarityNum * 10000 + grp.count
+        table.insert(inv.Pet.eligible, grp)
+    end
+
+    for k in pairs(State.selected.Pet) do
+        if not validPetSelectionKeys[k] then State.selected.Pet[k] = nil end
+    end
+
+    -- 3. GEAR (Lấy chuẩn tên từ Equip.Def(g.t).name + nguồn Map/Boss; Tier X/S/A xếp riêng, Tier B/C/D gom chung)
+    local validGearSelectionKeys = {}
+    local gearGroups = {}
+
+    for id, g in pairs(type(d.gear) == "table" and d.gear or {}) do
+        local r = tonumber(g.r) or 1
+        local rName, rCol = getGearRarityInfo(r)
+        local def = Equip and type(Equip.Def) == "function" and Equip.Def(g.t) or nil
+        local gName = (def and def.name) or (Meta.GearName and Meta.GearName(g)) or tostring(g.t or "Gear")
+        local mapName = (def and Equip and type(Equip.Maps) == "table" and Equip.Maps[def.map] and Equip.Maps[def.map].name) or ""
+        local lv = tonumber(g.l) or 0
+        local gradeObj = Equip and type(Equip.Grade) == "function" and Equip.Grade(g) or nil
+        local gradeId = gradeObj and tostring(gradeObj.id) or "D"
+        local gradeCol = (gradeObj and gradeObj.color) or Color3.fromRGB(165, 178, 210)
+        local qual = (Equip and type(Equip.Quality) == "function" and tonumber(Equip.Quality(g))) or 0
+        local rollPct = math.floor(qual * 100 + 0.5)
+        local isHigh = (HIGH_TIERS[gradeId] == true)
+        local okElig, reasonCode, reasonTxt = checkGearEligible(d, id)
+        local upperName = string.upper(tostring(gName))
+        local sourceTag = (mapName ~= "") and (string.upper(rName) .. " - " .. string.upper(mapName)) or string.upper(rName)
+
+        local parts = { sourceTag, string.format("TIER %s (%d%%)", gradeId, rollPct) }
+        if lv > 0 then table.insert(parts, "+" .. lv) end
+        local wearer = Meta.Wearer(d, id)
+        if wearer then
+            local wf = Defs.Form and Defs.Form(wearer, d.evo and d.evo[wearer] == true)
+            table.insert(parts, "Mang bởi " .. string.upper(tostring((wf and wf.name) or wearer)))
+        end
+        table.insert(parts, "[" .. tostring(id) .. "]")
+
+        local rawItem = {
+            tab        = "Gear",
+            tradeKind  = "gear",
+            id         = id,
+            gearType   = g.t,
+            name       = upperName,
+            cleanName  = upperName,
+            mapName    = mapName,
+            sourceTag  = sourceTag,
+            subText    = table.concat(parts, "  •  "),
+            rarityNum  = r,
+            rarityName = rName,
+            gradeId    = gradeId,
+            gradeRank  = TIER_RANK[gradeId] or 0,
+            rollPct    = rollPct,
+            qual       = qual,
+            isHighTier = isHigh,
+            tierBucket = isHigh and "HIGH" or "COMMON",
+            tierBadge  = gradeId .. " " .. rollPct .. "%",
+            tierColor  = gradeCol,
+            rarityRank = (TIER_RANK[gradeId] or 0) * 100000 + r * 1000 + lv * 20 + rollPct,
+            level      = lv,
+            color      = rCol,
+            have       = 1,
+            count      = 1,
+            stackable  = false,
+            isGroup    = false,
+            blocked    = not okElig,
+            blockCode  = reasonCode,
+            blockTag   = reasonCode == "EQUIPPED" and "ĐANG MANG"
+                or (reasonCode == "LOCKED" and "ĐANG KHÓA"
+                or (reasonCode == "REFORGE" and "REFORGE"
+                or (reasonCode == "LOW_RARITY" and "< LEGEND" or reasonTxt))),
+        }
+
+        if okElig then
+            inv.Gear.stats.eligible += 1
+            table.insert(inv.Gear.rawEligible, rawItem)
+
+            if isHigh then
+                inv.Gear.stats.highTier += 1
+                validGearSelectionKeys[id] = true
+                table.insert(inv.Gear.eligible, rawItem)
+            else
+                inv.Gear.stats.grouped += 1
+                local gKey = "grp:gear:" .. tostring(g.t) .. ":" .. tostring(r)
+                validGearSelectionKeys[gKey] = true
+                local grp = gearGroups[gKey]
+                if not grp then
+                    grp = {
+                        tab         = "Gear",
+                        tradeKind   = "gear",
+                        id          = gKey,
+                        gearType    = g.t,
+                        name        = upperName,
+                        cleanName   = upperName,
+                        mapName     = mapName,
+                        sourceTag   = sourceTag,
+                        rarityNum   = r,
+                        rarityName  = rName,
+                        color       = rCol,
+                        isGroup     = true,
+                        isHighTier  = false,
+                        tierBucket  = "COMMON",
+                        tierBadge   = "B-D",
+                        tierColor   = Color3.fromRGB(115, 198, 165),
+                        stackable   = false,
+                        members     = {},
+                        memberIds   = {},
+                        gradeCounts = {},
+                        have        = 0,
+                        count       = 0,
+                    }
+                    gearGroups[gKey] = grp
+                end
+                table.insert(grp.members, rawItem)
+                grp.gradeCounts[gradeId] = (grp.gradeCounts[gradeId] or 0) + 1
+            end
+        else
+            if reasonCode == "EQUIPPED" then
+                inv.Gear.stats.equipped += 1
+            elseif reasonCode == "LOCKED" then
+                inv.Gear.stats.locked += 1
+            elseif reasonCode == "REFORGE" then
+                inv.Gear.stats.reforge += 1
+            elseif reasonCode == "LOW_RARITY" then
+                inv.Gear.stats.lowRarity += 1
+            end
+            table.insert(inv.Gear.blocked, rawItem)
+        end
+    end
+
+    for _, grp in pairs(gearGroups) do
+        -- Trade lowest level & lowest roll first when pulling from grouped B/C/D pool
+        table.sort(grp.members, function(a, b)
+            if a.level ~= b.level then return a.level < b.level end
+            if a.qual ~= b.qual then return a.qual < b.qual end
+            return tostring(a.id) < tostring(b.id)
+        end)
+        for _, m in ipairs(grp.members) do
+            table.insert(grp.memberIds, m.id)
+        end
+        grp.have = #grp.memberIds
+        grp.count = #grp.memberIds
+        grp.subText = string.format(
+            "%s  •  Gom chung (%s)  •  x%d món (8/lượt)",
+            grp.sourceTag,
+            formatGradeBreakdown(grp.gradeCounts),
+            grp.count
+        )
+        grp.rarityRank = grp.rarityNum * 10000 + grp.count
+        table.insert(inv.Gear.eligible, grp)
+    end
+
+    for k in pairs(State.selected.Gear) do
+        if not validGearSelectionKeys[k] then State.selected.Gear[k] = nil end
+    end
+
+    -- Sort display lists: Grouped B/C/D first (so every item type is immediately visible), then X -> S -> A individually!
+    local function sortDisplayEntries(list)
+        table.sort(list, function(a, b)
+            local aGrp = a.isGroup and 1 or 0
+            local bGrp = b.isGroup and 1 or 0
+            if aGrp ~= bGrp then return aGrp > bGrp end
+            if a.rarityRank ~= b.rarityRank then return a.rarityRank > b.rarityRank end
+            if a.name ~= b.name then return a.name < b.name end
+            return tostring(a.id) < tostring(b.id)
+        end)
+    end
+    for _, tabName in ipairs({ "Hero", "Pet", "Gear", "Egg" }) do
+        sortDisplayEntries(inv[tabName].eligible)
+        sortDisplayEntries(inv[tabName].blocked)
+    end
+
+    State.inv = inv
+    -- Compute lightweight fingerprint across raw eligible counts & stacks so background refresh stays accurate
+    local sigParts = {}
+    for _, tName in ipairs({ "Hero", "Pet", "Gear", "Egg" }) do
+        local pack = inv[tName]
+        table.insert(sigParts, tName .. ":" .. #pack.rawEligible .. "/" .. #pack.blocked)
+        for _, it in ipairs(pack.eligible) do
+            table.insert(sigParts, tostring(it.id) .. "=" .. tostring(it.count or it.have))
+        end
+    end
+    local newSig = table.concat(sigParts, "|")
+    local changed = (newSig ~= State.lastInvSig)
+    State.lastInvSig = newSig
+    return inv, changed
+end
+
+-- Eligible pool for Auto Bulk (Pet or Gear), respecting TIER B/C/D | TIER B/C/D/A | TIER S/X + selected item + lock/equip exclusion
+local function getBulkEligiblePool(mode)
+    scanInventory()
+    local src = (mode == "Gear") and State.inv.Gear.rawEligible or State.inv.Pet.rawEligible
+    local out = {}
+    local wantedKey = BulkConfig.itemKey
+
+    for _, item in ipairs(src) do
+        local pass = matchesTierFilter(item.gradeId, BulkConfig.tierFilter)
+        if pass and wantedKey and wantedKey ~= "" then
+            local k = (mode == "Gear") and item.gearType or item.petKey
+            if k ~= wantedKey then pass = false end
+        end
+        if pass and BulkConfig.rarityExact > 0 and item.rarityNum ~= BulkConfig.rarityExact then
+            pass = false
+        end
+        if pass and mode == "Pet" then
+            if BulkConfig.skipShiny and item.shiny then pass = false end
+            if BulkConfig.skipStarred and (item.stars or 0) > 0 then pass = false end
+        elseif pass and mode == "Gear" then
+            if BulkConfig.skipUpgraded and (item.level or 0) > 0 then pass = false end
+        end
+        if pass then
+            table.insert(out, item)
+        end
+    end
+
+    -- Trade lowest quality first in BCD/BCDA; highest first if explicitly trading S/X
+    table.sort(out, function(a, b)
+        if BulkConfig.tierFilter == "SX" then
+            if a.rarityRank ~= b.rarityRank then return a.rarityRank > b.rarityRank end
+        else
+            if (a.gradeRank or 0) ~= (b.gradeRank or 0) then return (a.gradeRank or 0) < (b.gradeRank or 0) end
+            if (a.qual or 0) ~= (b.qual or 0) then return (a.qual or 0) < (b.qual or 0) end
+        end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return out
+end
+
+--====================================================================
+--  SERVER PLAYERS LIST
+--====================================================================
+local function refreshServerPlayers(silent)
+    local res, err = invokeTrade("players")
+    if res and res.ok and type(res.list) == "table" then
+        State.serverPlayers = res.list
+        -- Keep selected partner synced if still in server
+        if State.partnerId then
+            local found = false
+            for _, p in ipairs(res.list) do
+                if p.id == State.partnerId then
+                    State.partnerName = p.name
+                    found = true
+                    break
+                end
+            end
+            if not found and not State.running then
+                -- Keep name for clarity, just warn if user tries to start
+            end
+        end
+        return true, res.list
+    end
+    -- Fallback to Players service if remote momentarily unavailable
+    local fallback = {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LP then
+            table.insert(fallback, { id = pl.UserId, name = pl.Name, level = 0, busy = false, locked = false })
+        end
+    end
+    State.serverPlayers = fallback
+    if not silent and err then
+        pushLog("Không lấy được danh sách player từ Trade: " .. tostring(err), "warn")
+    end
+    return false, fallback
+end
+
+--====================================================================
+--  TRADE EVENT LISTENER (LIVE SESSION STATE + AUTO ACCEPT)
+--====================================================================
+local function resetSession(evName, evMsg)
+    State.session.active    = false
+    State.session.partner   = nil
+    State.session.you       = { gear = {}, pets = {}, chars = {}, eggs = {} }
+    State.session.them      = { gear = {}, pets = {}, chars = {}, eggs = {} }
+    State.session.youReady  = false
+    State.session.themReady = false
+    State.session.countdown = nil
+    State.session.changed   = false
+    State.session.lastEv    = evName
+    State.session.lastEvMsg = evMsg
+    State.session.lastEvAt  = os.clock()
+    State.session.seq += 1
+end
+
+local function autoBindPartnerByName(partnerName)
+    if type(partnerName) ~= "string" or partnerName == "" then return false end
+    local low = string.lower(partnerName)
+    for _, p in ipairs(State.serverPlayers or {}) do
+        if string.lower(tostring(p.name)) == low then
+            State.partnerId = p.id
+            State.partnerName = p.name
+            return true
+        end
+    end
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LP and string.lower(pl.Name) == low then
+            State.partnerId = pl.UserId
+            State.partnerName = pl.Name
+            return true
+        end
+    end
+    return false
+end
+
+local function syncExistingTradeSession()
+    -- If user injected script while a trade window is already open, adopt its active session cleanly
+    local TradeUIMod = safeReq(ClientFolder, "TradeUI")
+    if not (TradeUIMod and type(debug) == "table" and type(debug.getupvalues) == "function") then return end
+    for _, fn in pairs(TradeUIMod) do
+        if type(fn) == "function" then
+            local ok, ups = pcall(debug.getupvalues, fn)
+            if ok and type(ups) == "table" then
+                for _, v in pairs(ups) do
+                    if type(v) == "table" and type(v.partner) == "string" and type(v.you) == "table" and type(v.them) == "table" then
+                        State.session.active    = true
+                        State.session.partner   = v.partner
+                        State.session.you       = v.you
+                        State.session.them      = v.them
+                        State.session.youReady  = v.youReady == true
+                        State.session.themReady = v.themReady == true
+                        State.session.countdown = v.countdown
+                        State.session.changed   = v.changed == true
+                        if not State.partnerId then
+                            autoBindPartnerByName(v.partner)
+                        end
+                        return
+                    end
+                end
+            end
+        end
+    end
+end
+
+addConn(RE_TradeEv.OnClientEvent, function(ev, payload)
+    if not State.alive then return end
+    payload = type(payload) == "table" and payload or {}
+
+    if ev == "request" then
+        local fromId = payload.fromId
+        local fromName = tostring(payload.from or "?")
+        pushLog(string.format("Nhận lời mời trade từ %s (ID %s)", fromName, tostring(fromId)), "info")
+        -- CHỈ tự động chấp nhận lời mời đến khi bật "Ready nhận trade"!
+        if Settings.autoReadyReceiver then
+            local matchPartner = (not Settings.onlySelectedPartner) or (State.partnerId == nil) or (State.partnerId == fromId)
+            if matchPartner and not State.session.active then
+                task.spawn(function()
+                    task.wait(0.15)
+                    if not Settings.autoReadyReceiver or State.session.active then return end
+                    local res = invokeTrade("yes", fromId)
+                    dismissGamePopup("TradeRequest")
+                    if res and res.ok then
+                        pushLog("Ready nhận trade: đã tự chấp nhận lời mời từ " .. fromName, "ok")
+                    else
+                        pushLog("Ready nhận trade thất bại: " .. tostring(res and res.msg or "?"), "warn")
+                    end
+                end)
+            end
+        end
+        return
+    end
+
+    if ev == "open" or ev == "update" then
+        State.session.active    = true
+        State.session.partner   = tostring(payload.partner or State.partnerName or "?")
+        State.session.you       = type(payload.you) == "table" and payload.you or { gear = {}, pets = {}, chars = {}, eggs = {} }
+        State.session.them      = type(payload.them) == "table" and payload.them or { gear = {}, pets = {}, chars = {}, eggs = {} }
+        State.session.youReady  = payload.youReady == true
+        State.session.themReady = payload.themReady == true
+        State.session.countdown = payload.countdown
+        State.session.changed   = payload.changed == true
+        State.session.lastEv    = ev
+        State.session.lastEvMsg = nil
+        State.session.lastEvAt  = os.clock()
+        State.session.seq += 1
+        local mySeq = State.session.seq
+        if not State.partnerId and type(payload.partner) == "string" then
+            autoBindPartnerByName(payload.partner)
+        end
+
+        -- Ready nhận trade: khi BẬT và không chạy vòng gửi đồ -> tự động bấm READY để nhận!
+        if not State.running and not State.addingInTrade and Settings.autoReadyReceiver and not State.session.youReady then
+            local partnerMatch = (not Settings.onlySelectedPartner)
+                or (State.partnerName == nil)
+                or (string.lower(State.session.partner) == string.lower(State.partnerName))
+            if partnerMatch then
+                local themOffer = State.session.them or {}
+                local themCount = #(themOffer.gear or {}) + #(themOffer.pets or {}) + #(themOffer.chars or {}) + #(themOffer.eggs or {})
+                local delaySec = State.session.themReady and 0.2 or 0.75
+                if State.session.themReady or themCount > 0 then
+                    task.spawn(function()
+                        task.wait(delaySec)
+                        if not State.alive or State.running or State.addingInTrade then return end
+                        if not Settings.autoReadyReceiver or not State.session.active or State.session.youReady then return end
+                        if State.session.seq ~= mySeq and not State.session.themReady then return end
+                        local res = invokeTrade("ready", true)
+                        if res and res.ok then
+                            pushLog("Ready nhận trade: đã tự bấm READY với " .. tostring(State.session.partner), "ok")
+                        end
+                    end)
+                end
+            end
+        end
+        refreshStatusCard()
+        return
+    end
+
+    if ev == "declined" then
+        local by = tostring(payload.by or State.partnerName or "Đối phương")
+        resetSession("declined", by .. " đã từ chối lời mời trade")
+        pushLog(by .. " từ chối lời mời trade!", "warn")
+        refreshStatusCard()
+        return
+    end
+
+    if ev == "failed" then
+        local msg = tostring(payload.msg or "Server báo lỗi trade")
+        State.session.failedLatch = true
+        State.session.failedMsg = msg
+        resetSession("failed", msg)
+        pushLog("TRADE FAILED từ server: " .. msg, "err")
+        refreshStatusCard()
+        return
+    end
+
+    if ev == "closed" then
+        local msg = tostring(payload.msg or "Phiên trade đã bị đóng/hủy")
+        -- Preserve failedMsg if server sent "failed" right before "closed"
+        resetSession("closed", State.session.failedLatch and State.session.failedMsg or msg)
+        pushLog("Phiên trade đã đóng: " .. msg, "warn")
+        refreshStatusCard()
+        return
+    end
+
+    if ev == "done" then
+        resetSession("done", "Trade hoàn tất!")
+        if Settings.autoDismissDonePopup then
+            task.delay(0.15, function()
+                dismissGamePopup("TradeDone")
+            end)
+        end
+        refreshStatusCard()
+        return
+    end
+end)
+
+--====================================================================
+--  VERIFICATION STATUS & STOP HELPERS
+--====================================================================
+local function setStatus(phase, badge, headline, errCode, errDetail)
+    State.statusPhase    = phase
+    State.statusBadge    = badge
+    State.statusHeadline = headline
+    State.errorCode      = errCode
+    State.errorDetail    = errDetail
+    refreshStatusCard()
+end
+
+local function safeCancelIfOpen(forceCancel)
+    if State.session.active or forceCancel then
+        pcall(invokeTrade, "cancel")
+        task.wait(0.25)
+    end
+end
+
+local function stopWithError(errCode, label, reasonMsg)
+    State.running = false
+    State.runToken += 1
+    safeCancelIfOpen(true)
+
+    local done = State.verifiedTraded
+    local target = State.targetTotal
+    local unit = State.runUnitLabel
+    local remain = math.max(0, target - done)
+
+    local summary = string.format(
+        "[%s] %s  |  Đã trade xác minh: %d/%d %s (còn thiếu %d, xong %d lượt)",
+        tostring(label), tostring(reasonMsg), done, target, unit, remain, State.roundsDone
+    )
+    setStatus("ERROR", "DỪNG - " .. tostring(label), summary, errCode, tostring(reasonMsg))
+    pushLog("DỪNG KHẨN CẤP: " .. summary, "err")
+    showToast("DỪNG TRADE: " .. tostring(label) .. string.format(" (%d/%d %s)", done, target, unit), Color3.fromRGB(255, 92, 112))
+    scanInventory()
+    refreshAllUI()
+end
+
+local function stopByUser()
+    if not State.running then return end
+    State.running = false
+    State.runToken += 1
+    safeCancelIfOpen()
+
+    local summary = string.format(
+        "Đã dừng theo yêu cầu  |  Đã trade xác minh: %d/%d %s (%d lượt)",
+        State.verifiedTraded, State.targetTotal, State.runUnitLabel, State.roundsDone
+    )
+    setStatus("STOPPED", "ĐÃ DỪNG", summary, nil, nil)
+    pushLog(summary, "warn")
+    showToast("Đã dừng Auto Trade (" .. State.verifiedTraded .. "/" .. State.targetTotal .. ")", Color3.fromRGB(255, 190, 82))
+    scanInventory()
+    refreshAllUI()
+end
+
+local function finishSuccess(note)
+    State.running = false
+    State.runToken += 1
+    local summary = string.format(
+        "%s  |  Đã trade xác minh: %d/%d %s (%d lượt thành công)",
+        tostring(note or "HOÀN THÀNH ĐỦ SỐ LƯỢNG"),
+        State.verifiedTraded, State.targetTotal, State.runUnitLabel, State.roundsDone
+    )
+    setStatus("DONE", "HOÀN THÀNH", summary, nil, nil)
+    pushLog("XÁC MINH THÀNH CÔNG: " .. summary, "ok")
+    showToast(string.format("Hoàn thành! Đã trade %d/%d %s", State.verifiedTraded, State.targetTotal, State.runUnitLabel), Color3.fromRGB(52, 224, 152))
+    scanInventory()
+    refreshAllUI()
+end
+
+--====================================================================
+--  GROUND-TRUTH ROUND EXECUTOR (INVITE -> ADD <=8 -> READY -> VERIFY)
+--====================================================================
+-- Counts how many items from a batch are currently shown in State.session.you
+local function countInOffer(batch)
+    local you = State.session.you or {}
+    local gearSet, petSet, eggMap = {}, {}, {}
+    for _, g in ipairs(you.gear or {}) do
+        local gid = type(g) == "table" and g.id or g
+        if gid then gearSet[gid] = true end
+    end
+    for _, p in ipairs(you.pets or {}) do
+        local pid = type(p) == "table" and p.id or p
+        if pid then petSet[pid] = true end
+    end
+    for _, e in ipairs(you.eggs or {}) do
+        if type(e) == "table" and e.k then
+            eggMap[e.k] = (eggMap[e.k] or 0) + (tonumber(e.n) or 0)
+        end
+    end
+
+    local total = 0
+    for _, op in ipairs(batch) do
+        if op.kind == "gear" and gearSet[op.id] then
+            total += 1
+        elseif op.kind == "pet" and petSet[op.id] then
+            total += 1
+        elseif op.kind == "egg" then
+            total += math.min(op.qty or 1, eggMap[op.id] or 0)
+        end
+    end
+    return total
+end
+
+-- Snapshots bag state BEFORE a round to verify exact moved quantity AFTER "done"
+local function takePreSnapshot(ops)
+    local d = getData()
+    local snap = { pets = {}, gear = {}, stacks = {} }
+    if type(d) ~= "table" then return snap end
+    for _, op in ipairs(ops) do
+        if op.kind == "pet" then
+            snap.pets[op.id] = (type(d.petBag) == "table" and d.petBag[op.id] ~= nil)
+        elseif op.kind == "gear" then
+            snap.gear[op.id] = (type(d.gear) == "table" and d.gear[op.id] ~= nil)
+        elseif op.kind == "egg" then
+            snap.stacks[op.id] = Pets.Eggs(d, op.id) or 0
+        end
+    end
+    return snap
+end
+
+local function verifyMovedDelta(ops, preSnap)
+    -- Give replicator a short moment so UI.Data() reflects the completed trade
+    local moved = 0
+    for attempt = 1, 8 do
+        local d = getData()
+        if type(d) == "table" then
+            local m = 0
+            local stackChecked = {}
+            for _, op in ipairs(ops) do
+                if op.kind == "pet" then
+                    if preSnap.pets[op.id] and (type(d.petBag) ~= "table" or d.petBag[op.id] == nil) then
+                        m += 1
+                    end
+                elseif op.kind == "gear" then
+                    if preSnap.gear[op.id] and (type(d.gear) ~= "table" or d.gear[op.id] == nil) then
+                        m += 1
+                    end
+                elseif op.kind == "egg" and not stackChecked[op.id] then
+                    stackChecked[op.id] = true
+                    local before = preSnap.stacks[op.id] or 0
+                    local after = Pets.Eggs(d, op.id) or 0
+                    if before > after then
+                        m += math.min(op.qty or (before - after), before - after)
+                    end
+                end
+            end
+            moved = m
+            if moved > 0 then
+                return moved, true
+            end
+        end
+        task.wait(0.15)
+    end
+    -- Fallback if replication lagged slightly: count ops that server confirmed "add" ok
+    local expected = 0
+    for _, op in ipairs(ops) do
+        expected += (op.kind == "egg" and (op.qty or 1) or 1)
+    end
+    return expected, false
+end
+
+local function checkPartnerReadyForInvite(token)
+    local d = getData()
+    if not d then
+        stopWithError("NO_DATA", "MẤT DỮ LIỆU GAME", "Không đọc được dữ liệu người chơi từ UI.Data()")
+        return false
+    end
+    if d.tradeOk == false then
+        stopWithError("REGION_BLOCK", "BỊ CHẶN TRADE", "Tài khoản/khu vực của bạn không mở tính năng Trade")
+        return false
+    end
+    if type(d.verify) == "table" and d.verify.Trade then
+        stopWithError("VERIFY_REQ", "CẦN XÁC MINH ACC", "Roblox yêu cầu xác minh tài khoản trước khi Trade")
+        return false
+    end
+    if not State.partnerId then
+        stopWithError("NO_PARTNER", "CHƯA CHỌN ĐỐI PHƯƠNG", "Vui lòng chọn người chơi muốn trade trước")
+        return false
+    end
+    if not Players:GetPlayerByUserId(State.partnerId) then
+        stopWithError("PARTNER_LEFT", "ĐỐI PHƯƠNG RỜI SERVER", "Người chơi " .. tostring(State.partnerName) .. " không còn trong server")
+        return false
+    end
+
+    -- Wait up to 8s if partner is momentarily "busy" from previous round settling
+    local busyDeadline = os.clock() + 8
+    while State.running and State.runToken == token do
+        local ok, plist = refreshServerPlayers(true)
+        if ok and type(plist) == "table" then
+            local info = nil
+            for _, p in ipairs(plist) do
+                if p.id == State.partnerId then
+                    info = p
+                    break
+                end
+            end
+            if not info then
+                stopWithError("PARTNER_LEFT", "ĐỐI PHƯƠNG RỜI SERVER", "Không thấy " .. tostring(State.partnerName) .. " trong danh sách Trade của server")
+                return false
+            end
+            if info.locked then
+                stopWithError("PARTNER_LOCKED", "ĐỐI PHƯƠNG TẮT TRADE", tostring(info.name) .. " đang tắt Trade Requests hoặc chưa đủ điều kiện Trade")
+                return false
+            end
+            if not info.busy then
+                return true
+            end
+            if os.clock() >= busyDeadline then
+                stopWithError("PARTNER_BUSY", "ĐỐI PHƯƠNG ĐANG BẬN", tostring(info.name) .. " đang trong phiên trade khác quá lâu (>8s)")
+                return false
+            end
+            setStatus("INVITING", "CHỜ ĐỐI PHƯƠNG", string.format("Lượt #%d: %s đang bận phiên trước, chờ rảnh...", State.currentRound, tostring(info.name)))
+            task.wait(0.6)
+        else
+            return true
+        end
+    end
+    return false
+end
+
+-- Executes ONE full trade round with up to 8 slots
+-- ops = { { kind = "pet"|"gear"|"egg", id = string, qty = number?, name = string }, ... } (max 8 slots)
+-- Returns: success (bool), verifiedMoved (number), skippedIds (table)
+local function executeTradeRound(token, ops, allowSwapSupplier)
+    if not State.running or State.runToken ~= token then return false, 0, {} end
+    if #ops == 0 then return false, 0, {} end
+
+    -- Clear previous round failure latch before starting a fresh round
+    State.session.failedLatch = false
+    State.session.failedMsg = nil
+
+    State.currentBatchSize = 0
+    for _, op in ipairs(ops) do
+        State.currentBatchSize += (op.kind == "egg" and (op.qty or 1) or 1)
+    end
+    State.currentBatchAdded = 0
+    State.currentBatchSlots = 0
+
+    -- Step 1: Open trade session (unless already open with the exact partner)
+    local alreadyOpenWithPartner = State.session.active
+        and State.partnerName
+        and State.session.partner
+        and string.lower(State.session.partner) == string.lower(State.partnerName)
+
+    if not alreadyOpenWithPartner then
+        if State.session.active then
+            safeCancelIfOpen()
+        end
+        if not checkPartnerReadyForInvite(token) then
+            return false, 0, {}
+        end
+
+        local seqBefore = State.session.seq
+        setStatus(
+            "INVITING",
+            string.format("MỜI LƯỢT #%d", State.currentRound),
+            string.format("Đang gửi lời mời trade tới %s (%d/%d %s)...", tostring(State.partnerName), State.verifiedTraded, State.targetTotal, State.runUnitLabel)
+        )
+        pushLog(string.format("Lượt #%d: Gửi lời mời trade tới %s...", State.currentRound, tostring(State.partnerName)), "info")
+
+        local askRes, askErr = invokeTrade("ask", State.partnerId)
+        if not (askRes and askRes.ok) then
+            local cls = classifyTradeError(askErr or "Không thể gửi lời mời trade")
+            stopWithError(cls.code, cls.label, cls.msg)
+            return false, 0, {}
+        end
+
+        -- Wait for TradeEv("open") or "declined" / "failed" / "closed" / timeout
+        local deadline = os.clock() + Settings.inviteTimeout
+        while State.running and State.runToken == token do
+            if State.session.failedLatch then
+                local cls = classifyTradeError(State.session.failedMsg)
+                stopWithError(cls.code, cls.label, cls.msg)
+                return false, 0, {}
+            end
+            if State.session.active then
+                break
+            end
+            if State.session.seq > seqBefore then
+                if State.session.lastEv == "declined" then
+                    stopWithError("DECLINED", "ĐỐI PHƯƠNG TỪ CHỐI", tostring(State.session.lastEvMsg or "Đối phương từ chối lời mời"))
+                    return false, 0, {}
+                elseif State.session.lastEv == "failed" then
+                    local cls = classifyTradeError(State.session.lastEvMsg)
+                    stopWithError(cls.code, cls.label, cls.msg)
+                    return false, 0, {}
+                elseif State.session.lastEv == "closed" then
+                    local cls = classifyTradeError(State.session.lastEvMsg)
+                    stopWithError(cls.code, cls.label, cls.msg)
+                    return false, 0, {}
+                end
+            end
+            if not Players:GetPlayerByUserId(State.partnerId) then
+                stopWithError("PARTNER_LEFT", "ĐỐI PHƯƠNG RỜI SERVER", tostring(State.partnerName) .. " đã thoát khỏi server trong lúc chờ chấp nhận")
+                return false, 0, {}
+            end
+            local rem = math.ceil(deadline - os.clock())
+            if rem <= 0 then
+                stopWithError("INVITE_TIMEOUT", "QUÁ HẠN CHỜ MỜI", string.format("%s không chấp nhận trade sau %ds", tostring(State.partnerName), Settings.inviteTimeout))
+                return false, 0, {}
+            end
+            setStatus(
+                "INVITING",
+                string.format("CHỜ CHẤP NHẬN (%ds)", rem),
+                string.format("Lượt #%d: Đang chờ %s bấm Accept... (%d/%d %s)", State.currentRound, tostring(State.partnerName), State.verifiedTraded, State.targetTotal, State.runUnitLabel)
+            )
+            task.wait(0.2)
+        end
+
+        if not State.running or State.runToken ~= token then return false, 0, {} end
+        task.wait(0.2)
+    end
+
+    -- Verify partner identity inside opened session
+    if State.partnerName and State.session.partner and string.lower(State.session.partner) ~= string.lower(State.partnerName) then
+        stopWithError("WRONG_PARTNER", "SAI ĐỐI PHƯƠNG", string.format("Đang mở trade với %s thay vì %s — dừng để an toàn!", tostring(State.session.partner), tostring(State.partnerName)))
+        return false, 0, {}
+    end
+
+    -- Step 2: Add items (strictly re-verifying NOT locked & NOT equipped right before every "add"!)
+    local addedOps = {}
+    local skippedIds = {}
+    local slotsUsed = 0
+    local idx = 1
+
+    while idx <= #ops and slotsUsed < MAX_SLOTS_PER_TRADE do
+        if not State.running or State.runToken ~= token then
+            return false, 0, skippedIds
+        end
+        if State.session.failedLatch then
+            local cls = classifyTradeError(State.session.failedMsg)
+            stopWithError(cls.code, cls.label, cls.msg)
+            return false, 0, skippedIds
+        end
+        if not State.session.active then
+            local ev = State.session.lastEv
+            local cls = classifyTradeError(State.session.lastEvMsg or "Phiên trade bị đóng giữa chừng lúc đang bỏ đồ")
+            stopWithError(ev == "failed" and cls.code or "CLOSED_MID_ADD", cls.label, cls.msg)
+            return false, 0, skippedIds
+        end
+
+        local op = ops[idx]
+        idx += 1
+
+        -- Live re-validation right before invoke (zero chance of adding locked/equipped item)
+        local fresh = getData()
+        local canAdd, failCode, failMsg, liveQty = false, nil, nil, op.qty or 1
+        if op.kind == "pet" then
+            canAdd, failCode, failMsg = checkPetEligible(fresh, op.id)
+        elseif op.kind == "gear" then
+            canAdd, failCode, failMsg = checkGearEligible(fresh, op.id)
+        elseif op.kind == "egg" then
+            local have
+            canAdd, have, failCode, failMsg = checkStackEligible(fresh, op.id)
+            if canAdd then
+                liveQty = math.clamp(math.floor(op.qty or 1), 1, have)
+            end
+        end
+
+        if not canAdd then
+            skippedIds[op.id] = true
+            pushLog(string.format("Bỏ qua %s (%s): %s", tostring(op.name or op.id), tostring(failCode), tostring(failMsg)), "warn")
+            -- Try pulling a replacement from bulk supplier if available
+            if type(allowSwapSupplier) == "function" then
+                local replacement = allowSwapSupplier(skippedIds)
+                if replacement then
+                    table.insert(ops, replacement)
+                end
+            end
+        else
+            setStatus(
+                "ADDING",
+                string.format("ĐANG BỎ ĐỒ (%d/%d)", slotsUsed + 1, math.min(MAX_SLOTS_PER_TRADE, #ops)),
+                string.format("Lượt #%d: Đang bỏ %s%s...", State.currentRound, tostring(op.name or op.id), op.kind == "egg" and (" x" .. liveQty) or "")
+            )
+
+            local addRes, addErr
+            if op.kind == "egg" then
+                addRes, addErr = invokeTrade("add", "egg", op.id, liveQty)
+            else
+                addRes, addErr = invokeTrade("add", op.kind, op.id)
+            end
+
+            if addRes and addRes.ok then
+                slotsUsed += 1
+                local rec = { kind = op.kind, id = op.id, qty = liveQty, name = op.name }
+                table.insert(addedOps, rec)
+                State.currentBatchAdded += (op.kind == "egg" and liveQty or 1)
+                State.currentBatchSlots = slotsUsed
+                refreshStatusCard()
+            else
+                local cls = classifyTradeError(addErr or "Server từ chối thêm vật phẩm vào trade")
+                if cls.code == "OFFER_SLOTS_FULL" then
+                    pushLog("Đã chạm giới hạn slot trong lượt này — chuyển sang Ready.", "info")
+                    break
+                elseif cls.code == "ITEM_BLOCKED" then
+                    skippedIds[op.id] = true
+                    pushLog(string.format("Server chặn item %s (%s) — bỏ qua!", tostring(op.name or op.id), tostring(cls.msg)), "warn")
+                    if type(allowSwapSupplier) == "function" then
+                        local replacement = allowSwapSupplier(skippedIds)
+                        if replacement then
+                            table.insert(ops, replacement)
+                        end
+                    end
+                else
+                    -- Partner full bag or server error during add -> STOP immediately!
+                    stopWithError(cls.code, cls.label, "Lỗi khi bỏ " .. tostring(op.name or op.id) .. ": " .. cls.msg)
+                    return false, 0, skippedIds
+                end
+            end
+
+            task.wait(Settings.addStepDelay)
+        end
+    end
+
+    if #addedOps == 0 then
+        stopWithError("NO_ITEMS_ADDED", "KHÔNG BỎ ĐƯỢC ĐỒ", "Không có vật phẩm hợp lệ nào được thêm vào lượt này (tất cả đều bị khóa/đang mang hoặc thiếu)")
+        return false, 0, skippedIds
+    end
+
+    -- Snapshot bag right BEFORE waiting/Ready so we can verify actual delta after "done"
+    local preSnap = takePreSnapshot(addedOps)
+    local offerConfirmedCount = countInOffer(addedOps)
+
+    -- Step 3: CHỈ tự bấm READY khi Settings.autoAcceptTrade đang BẬT!
+    local didAutoReady = false
+    if Settings.autoAcceptTrade then
+        pushLog(string.format("Lượt #%d: Đã bỏ %d mục vào trade (xác nhận trên ô: %d) -> Auto Accept ON -> bấm READY...", State.currentRound, State.currentBatchAdded, offerConfirmedCount), "info")
+        local readyRes, readyErr = invokeTrade("ready", true)
+        if not (readyRes and readyRes.ok) then
+            local cls = classifyTradeError(readyErr or "Server từ chối bấm Ready")
+            stopWithError(cls.code, cls.label, "Lỗi khi bấm Ready: " .. cls.msg)
+            return false, 0, skippedIds
+        end
+        didAutoReady = true
+    else
+        pushLog(string.format("Lượt #%d: Đã bỏ %d mục vào trade (ô: %d) — Auto Accept đang TẮT, chờ bạn tự bấm READY!", State.currentRound, State.currentBatchAdded, offerConfirmedCount), "info")
+    end
+
+    local readyDeadline = os.clock() + Settings.readyTimeout
+    local reReadyCount = 0
+    local lastReReadyAt = os.clock()
+
+    while State.running and State.runToken == token do
+        if State.session.failedLatch then
+            local cls = classifyTradeError(State.session.failedMsg)
+            stopWithError(cls.code, cls.label, cls.msg)
+            return false, 0, skippedIds
+        end
+        if not State.session.active then
+            local ev = State.session.lastEv
+            if ev == "done" then
+                -- Ground-truth verification against live bag!
+                local moved, exactVerified = verifyMovedDelta(addedOps, preSnap)
+                State.verifiedTraded += moved
+                State.roundsDone += 1
+                pushLog(
+                    string.format(
+                        "XÁC MINH LƯỢT #%d THÀNH CÔNG: +%d %s%s (Tổng: %d/%d)",
+                        State.currentRound,
+                        moved,
+                        State.runUnitLabel,
+                        exactVerified and " [đã kiểm kho]" or " [xác nhận offer]",
+                        State.verifiedTraded,
+                        State.targetTotal
+                    ),
+                    "ok"
+                )
+                refreshStatusCard()
+                return true, moved, skippedIds
+            elseif ev == "failed" then
+                local cls = classifyTradeError(State.session.lastEvMsg)
+                stopWithError(cls.code, cls.label, cls.msg)
+                return false, 0, skippedIds
+            else
+                -- closed / cancelled / partner left during ready or countdown
+                local rawMsg = State.session.lastEvMsg or "Phiên trade bị đóng trước khi hoàn tất"
+                local cls = classifyTradeError(rawMsg)
+                if not Players:GetPlayerByUserId(State.partnerId) then
+                    stopWithError("PARTNER_LEFT", "ĐỐI PHƯƠNG RỜI SERVER", tostring(State.partnerName) .. " đã rời server giữa phiên trade")
+                elseif cls.code == "BAG_FULL" or cls.code == "TRADE_BLOCKED" then
+                    stopWithError(cls.code, cls.label, cls.msg)
+                else
+                    stopWithError("TRADE_CANCELLED", "PHIÊN TRADE BỊ HỦY", rawMsg)
+                end
+                return false, 0, skippedIds
+            end
+        end
+
+        -- Check partner presence
+        if not Players:GetPlayerByUserId(State.partnerId) then
+            stopWithError("PARTNER_LEFT", "ĐỐI PHƯƠNG RỜI SERVER", tostring(State.partnerName) .. " đã thoát server trong lúc chờ Ready")
+            return false, 0, skippedIds
+        end
+
+        -- CHỈ tự bấm Ready / re-ready khi Settings.autoAcceptTrade == true!
+        if Settings.autoAcceptTrade and not State.session.youReady and not State.session.countdown and ((not didAutoReady) or (os.clock() - lastReReadyAt >= 0.7)) then
+            if didAutoReady then
+                reReadyCount += 1
+                if reReadyCount > 5 then
+                    stopWithError("OFFER_LOOP", "ĐỐI PHƯƠNG ĐỔI OFFER LIÊN TỤC", "Đã tự bấm lại Ready quá 5 lần trong 1 lượt — dừng để tránh bug!")
+                    return false, 0, skippedIds
+                end
+            end
+            -- Verify our items are still present in our offer before readying
+            if countInOffer(addedOps) == 0 then
+                stopWithError("OFFER_EMPTY", "OFFER BỊ TRỐNG BẤT THƯỜNG", "Vật phẩm trong khung trade biến mất bất thường — dừng để bảo vệ đồ!")
+                return false, 0, skippedIds
+            end
+            lastReReadyAt = os.clock()
+            local r2, e2 = invokeTrade("ready", true)
+            if not (r2 and r2.ok) then
+                local cls = classifyTradeError(e2 or "Không thể bấm Ready")
+                stopWithError(cls.code, cls.label, "Lỗi khi bấm Ready: " .. cls.msg)
+                return false, 0, skippedIds
+            end
+            if didAutoReady then
+                pushLog(string.format("Đối phương thay đổi offer — đã xác nhận lại Ready (%d/5)", reReadyCount), "warn")
+            end
+            didAutoReady = true
+        end
+
+        local rem = math.ceil(readyDeadline - os.clock())
+        if rem <= 0 then
+            stopWithError("READY_TIMEOUT", "QUÁ HẠN CHỜ READY", string.format("Quá thời gian chờ hoàn tất Ready (%ds) — đã hủy phiên an toàn", Settings.readyTimeout))
+            return false, 0, skippedIds
+        end
+
+        local subTxt
+        if State.session.countdown then
+            subTxt = string.format("Lượt #%d: Cả 2 đã Ready — đang đếm ngược hoàn tất...", State.currentRound)
+        elseif not Settings.autoAcceptTrade and not State.session.youReady then
+            subTxt = string.format("Lượt #%d: Đã bỏ đồ xong — Auto Accept đang TẮT, chờ bạn bấm READY tay (%ds)...", State.currentRound, rem)
+        elseif State.session.themReady then
+            subTxt = string.format("Lượt #%d: %s đã Ready — đang đồng bộ...", State.currentRound, tostring(State.partnerName))
+        else
+            subTxt = string.format("Lượt #%d: Đang chờ %s bấm Ready (%ds)...", State.currentRound, tostring(State.partnerName), rem)
+        end
+        setStatus("WAITING", State.session.countdown and "ĐANG ĐẾM NGƯỢC" or ((not Settings.autoAcceptTrade and not State.session.youReady) and "CHỜ BẠN READY" or "CHỜ READY"), subTxt)
+        task.wait(0.2)
+    end
+
+    return false, 0, skippedIds
+end
+
+--====================================================================
+--  HIGH-LEVEL RUNNERS: (1) AUTO BULK PET/GEAR  |  (2) SELECTED QUEUE
+--====================================================================
+local function startBulkAutoTrade()
+    if State.running then
+        showToast("Auto Trade đang chạy rồi!", Color3.fromRGB(255, 194, 84))
+        return
+    end
+    if not State.partnerId then
+        showToast("Hãy chọn người chơi muốn trade ở thanh trên trước!", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    local mode = BulkConfig.mode -- "Pet" | "Gear"
+    local reqQty = math.floor(tonumber(BulkConfig.targetQty) or 0)
+    if reqQty < 1 then
+        showToast("Số lượng yêu cầu phải >= 1!", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    local pool = getBulkEligiblePool(mode)
+    if #pool == 0 then
+        local st = (mode == "Gear") and State.inv.Gear.stats or State.inv.Pet.stats
+        showToast(string.format("Không có %s khả dụng! (Đang khóa: %d, Đang mang: %d)", mode, st.locked or 0, st.equipped or 0), Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    State.runToken += 1
+    local token = State.runToken
+    State.running          = true
+    State.runMode          = (mode == "Gear") and "BULK_GEAR" or "BULK_PET"
+    State.runUnitLabel     = mode
+    State.verifiedTraded   = 0
+    State.targetTotal      = reqQty
+    State.roundsDone       = 0
+    State.roundsExpected   = math.ceil(reqQty / MAX_SLOTS_PER_TRADE)
+    State.currentRound     = 0
+    State.currentBatchSize = 0
+    State.currentBatchAdded = 0
+    State.currentBatchSlots = 0
+    State.startedAt        = os.clock()
+    State.errorCode        = nil
+    State.errorDetail      = nil
+
+    pushLog(
+        string.format(
+            "BẮT ĐẦU AUTO BULK %s: Mục tiêu %d %s (khả dụng %d, dự kiến %d lượt x 8) -> %s",
+            string.upper(mode), reqQty, mode, #pool, State.roundsExpected, tostring(State.partnerName)
+        ),
+        "info"
+    )
+    refreshAllUI()
+
+    local th = task.spawn(function()
+        local globalSkipped = {}
+
+        while State.running and State.runToken == token do
+            local remaining = State.targetTotal - State.verifiedTraded
+            if remaining <= 0 then
+                finishSuccess("ĐÃ TRADE ĐỦ SỐ LƯỢNG YÊU CẦU")
+                return
+            end
+
+            -- Always re-scan live inventory so locked/equipped changes mid-run are honored immediately
+            local livePool = getBulkEligiblePool(mode)
+            local freshList = {}
+            for _, item in ipairs(livePool) do
+                if not globalSkipped[item.id] then
+                    table.insert(freshList, item)
+                end
+            end
+
+            if #freshList == 0 then
+                local st = (mode == "Gear") and State.inv.Gear.stats or State.inv.Pet.stats
+                stopWithError(
+                    "OUT_OF_ITEMS",
+                    "HẾT ĐỒ KHẢ DỤNG",
+                    string.format("Không còn %s hợp lệ (đã lọc khóa: %d, đang mang: %d)", mode, st.locked or 0, st.equipped or 0)
+                )
+                return
+            end
+
+            local takeCount = math.min(MAX_SLOTS_PER_TRADE, remaining, #freshList)
+            local batchOps = {}
+            local takenSet = {}
+            for i = 1, takeCount do
+                local it = freshList[i]
+                takenSet[it.id] = true
+                table.insert(batchOps, {
+                    kind = it.tradeKind,
+                    id   = it.id,
+                    name = it.name,
+                })
+            end
+
+            -- Replacement supplier if an item gets skipped mid-batch
+            local function supplyReplacement(localSkipped)
+                local curPool = getBulkEligiblePool(mode)
+                for _, it in ipairs(curPool) do
+                    if not takenSet[it.id] and not globalSkipped[it.id] and not localSkipped[it.id] then
+                        takenSet[it.id] = true
+                        return { kind = it.tradeKind, id = it.id, name = it.name }
+                    end
+                end
+                return nil
+            end
+
+            State.currentRound += 1
+            local ok, _moved, skipped = executeTradeRound(token, batchOps, supplyReplacement)
+            for sid in pairs(skipped or {}) do
+                globalSkipped[sid] = true
+            end
+            if not ok then
+                return
+            end
+
+            if State.verifiedTraded >= State.targetTotal then
+                finishSuccess("ĐÃ TRADE ĐỦ SỐ LƯỢNG YÊU CẦU")
+                return
+            end
+
+            -- Calm pause between rounds so server settles cleanly
+            local waitEnd = os.clock() + Settings.roundDelay
+            while State.running and State.runToken == token and os.clock() < waitEnd do
+                setStatus(
+                    "RUNNING",
+                    "CHUẨN BỊ LƯỢT TIẾP",
+                    string.format("Đã xác minh %d/%d %s — bắt đầu lượt #%d sau %.1fs...", State.verifiedTraded, State.targetTotal, mode, State.currentRound + 1, math.max(0, waitEnd - os.clock()))
+                )
+                task.wait(0.15)
+            end
+        end
+    end)
+    table.insert(State.threads, th)
+end
+
+--====================================================================
+--  ADD IN TRADE (BỎ THẲNG VÀO PHIÊN TRADE ĐANG MỞ — KHÔNG CẦN MỜI LẠI)
+--====================================================================
+local function getCurrentOfferState()
+    local y = State.session.you or {}
+    local used = 0
+    local idSet = {}
+    local stackSet = {}
+    for _, g in ipairs(y.gear or {}) do
+        used += 1
+        local gid = type(g) == "table" and g.id or g
+        if gid then idSet[gid] = true end
+    end
+    for _, p in ipairs(y.pets or {}) do
+        used += 1
+        local pid = type(p) == "table" and p.id or p
+        if pid then idSet[pid] = true end
+    end
+    for _, c in ipairs(y.chars or {}) do
+        used += 1
+        if c then idSet["char:" .. tostring(c)] = true end
+    end
+    for _, e in ipairs(y.eggs or {}) do
+        used += 1
+        if type(e) == "table" and e.k then stackSet[e.k] = true end
+    end
+    return used, math.max(0, MAX_SLOTS_PER_TRADE - used), idSet, stackSet
+end
+
+local function addInCurrentTrade(source)
+    if State.running or State.addingInTrade then
+        showToast("Đang xử lý giao dịch khác — vui lòng chờ!", Color3.fromRGB(255, 194, 84))
+        return
+    end
+    if not State.session.active then
+        syncExistingTradeSession()
+    end
+    if not State.session.active then
+        showToast("Bạn đang không ở trong phiên Trade nào! Hãy mở Trade trước.", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    local usedSlots, freeSlots, inOfferIds, inOfferStacks = getCurrentOfferState()
+    local ops = {}
+
+    if source == "Bulk" then
+        if freeSlots <= 0 then
+            showToast("Khung Trade của bạn đã đủ 8/8 ô rồi!", Color3.fromRGB(255, 194, 84))
+            return
+        end
+        local pool = getBulkEligiblePool(BulkConfig.mode)
+        local req = math.max(1, math.floor(tonumber(BulkConfig.targetQty) or 1))
+        local cap = math.min(req, freeSlots)
+        for _, it in ipairs(pool) do
+            if #ops >= cap then break end
+            if not inOfferIds[it.id] then
+                table.insert(ops, { kind = it.tradeKind, id = it.id, qty = 1, name = it.name })
+            end
+        end
+        if #ops == 0 then
+            showToast("Không còn " .. BulkConfig.mode .. " khả dụng khớp bộ lọc để bỏ vào Trade!", Color3.fromRGB(255, 102, 118))
+            return
+        end
+    else
+        local allOps = buildQueueFromSelection(source)
+        if #allOps == 0 then
+            showToast("Hãy chọn ít nhất 1 vật phẩm ở tab " .. tostring(source) .. " trước!", Color3.fromRGB(255, 102, 118))
+            return
+        end
+        local remSlots = freeSlots
+        for _, op in ipairs(allOps) do
+            if op.kind == "egg" then
+                if inOfferStacks[op.id] or remSlots > 0 then
+                    if not inOfferStacks[op.id] then
+                        remSlots -= 1
+                        inOfferStacks[op.id] = true
+                    end
+                    table.insert(ops, op)
+                end
+            else
+                if remSlots > 0 and not inOfferIds[op.id] then
+                    remSlots -= 1
+                    inOfferIds[op.id] = true
+                    table.insert(ops, op)
+                end
+            end
+        end
+        if #ops == 0 then
+            showToast("Khung Trade đã đủ 8/8 ô hoặc các món chọn đều đã ở trong Trade!", Color3.fromRGB(255, 194, 84))
+            return
+        end
+    end
+
+    State.addingInTrade = true
+    State.session.failedLatch = false
+    State.session.failedMsg = nil
+    local addedUnits = 0
+    local addedSlots = 0
+    local totalUnitsReq = 0
+    for _, op in ipairs(ops) do
+        totalUnitsReq += (op.kind == "egg" and (op.qty or 1) or 1)
+    end
+
+    State.runUnitLabel = (source == "Bulk") and BulkConfig.mode or tostring(source)
+    State.targetTotal = totalUnitsReq
+    State.verifiedTraded = 0
+    State.currentRound = 1
+    State.roundsExpected = 1
+    State.currentBatchSlots = usedSlots
+    setStatus("ADDING", "ADD IN TRADE", string.format("Đang bỏ %d mục vào phiên Trade với %s...", totalUnitsReq, tostring(State.session.partner or "?")))
+
+    local th = task.spawn(function()
+        local errHit = nil
+        for _, op in ipairs(ops) do
+            if not State.alive or not State.session.active then
+                errHit = { label = "PHIÊN TRADE ĐÃ ĐÓNG", msg = State.session.lastEvMsg or "Phiên trade đã đóng trong lúc bỏ đồ" }
+                break
+            end
+            if State.session.failedLatch then
+                local cls = classifyTradeError(State.session.failedMsg)
+                errHit = { label = cls.label, msg = cls.msg }
+                break
+            end
+
+            -- Strict live check right before remote invoke (never add locked/equipped)
+            local fresh = getData()
+            local canAdd, _, failMsg, liveQty = false, nil, nil, op.qty or 1
+            if op.kind == "pet" then
+                canAdd, _, failMsg = checkPetEligible(fresh, op.id)
+            elseif op.kind == "gear" then
+                canAdd, _, failMsg = checkGearEligible(fresh, op.id)
+            elseif op.kind == "egg" then
+                local have
+                canAdd, have, _, failMsg = checkStackEligible(fresh, op.id)
+                if canAdd then liveQty = math.clamp(math.floor(op.qty or 1), 1, have) end
+            end
+
+            if canAdd then
+                local res, err
+                if op.kind == "egg" then
+                    res, err = invokeTrade("add", "egg", op.id, liveQty)
+                else
+                    res, err = invokeTrade("add", op.kind, op.id)
+                end
+                if res and res.ok then
+                    local delta = (op.kind == "egg") and liveQty or 1
+                    addedUnits += delta
+                    addedSlots += 1
+                    State.verifiedTraded = addedUnits
+                    State.currentBatchSlots = math.min(MAX_SLOTS_PER_TRADE, usedSlots + addedSlots)
+                    setStatus("ADDING", "ADD IN TRADE", string.format("Đã bỏ %d/%d %s vào Trade...", addedUnits, totalUnitsReq, State.runUnitLabel))
+                else
+                    local cls = classifyTradeError(err or "Server từ chối bỏ đồ")
+                    if cls.code == "OFFER_SLOTS_FULL" then
+                        pushLog("Add In Trade: đã đầy 8/8 ô trong phiên Trade.", "info")
+                        break
+                    elseif cls.code == "ITEM_BLOCKED" then
+                        pushLog("Add In Trade bỏ qua " .. tostring(op.name) .. ": " .. tostring(cls.msg), "warn")
+                    else
+                        errHit = { label = cls.label, msg = cls.msg }
+                        break
+                    end
+                end
+                task.wait(Settings.addStepDelay)
+            else
+                pushLog("Add In Trade bỏ qua " .. tostring(op.name) .. ": " .. tostring(failMsg), "warn")
+            end
+        end
+
+        State.addingInTrade = false
+        if errHit then
+            local msg = string.format("[%s] %s  |  Đã bỏ vào Trade: %d/%d %s", errHit.label, errHit.msg, addedUnits, totalUnitsReq, State.runUnitLabel)
+            setStatus("ERROR", "LỖI ADD IN TRADE", msg, "ADD_ERR", errHit.msg)
+            pushLog("Add In Trade lỗi: " .. msg, "err")
+            showToast("Lỗi Add In Trade: " .. errHit.label, Color3.fromRGB(255, 92, 112))
+            return
+        end
+
+        -- CHỈ tự bấm READY khi Auto Accept đang BẬT!
+        local readyNote = "Auto Accept đang TẮT — hãy tự bấm READY!"
+        if Settings.autoAcceptTrade and addedUnits > 0 and State.session.active and not State.session.youReady then
+            local rOk, rErr = invokeTrade("ready", true)
+            if rOk and rOk.ok then
+                readyNote = "Auto Accept ON — đã tự bấm READY!"
+            else
+                readyNote = "Không thể tự Ready: " .. tostring(rErr or "?")
+            end
+        end
+
+        local okMsg = string.format("ADD IN TRADE xong: +%d %s (%s)", addedUnits, State.runUnitLabel, readyNote)
+        setStatus("DONE", "ĐÃ BỎ VÀO TRADE", okMsg)
+        pushLog(okMsg, "ok")
+        showToast(string.format("Đã bỏ +%d %s vào Trade!", addedUnits, State.runUnitLabel), Color3.fromRGB(52, 224, 152))
+        refreshAllUI()
+    end)
+    table.insert(State.threads, th)
+end
+
+-- Trade explicitly selected items from one tab OR across all 4 tabs (Hero / Pet / Gear / Egg)
+-- Expands grouped B/C/D rows into individual live-verified item IDs (max 8 slots per round)
+local function buildQueueFromSelection(onlyTab)
+    scanInventory()
+    local tabs = onlyTab and { onlyTab } or { "Hero", "Egg", "Pet", "Gear" }
+    local ops = {}
+    local totalUnits = 0
+
+    for _, tName in ipairs(tabs) do
+        local selMap = State.selected[tName] or {}
+        for _, item in ipairs(State.inv[tName].eligible) do
+            if selMap[item.id] then
+                if item.stackable then
+                    local qty = math.clamp(math.floor(State.customQty[item.id] or 1), 1, item.have)
+                    table.insert(ops, {
+                        kind   = "egg",
+                        id     = item.id,
+                        selKey = item.id,
+                        qty    = qty,
+                        name   = item.name,
+                        tab    = tName,
+                    })
+                    totalUnits += qty
+                elseif item.isGroup and type(item.memberIds) == "table" then
+                    for _, mid in ipairs(item.memberIds) do
+                        table.insert(ops, {
+                            kind   = item.tradeKind,
+                            id     = mid,
+                            selKey = item.id,
+                            qty    = 1,
+                            name   = item.name,
+                            tab    = tName,
+                        })
+                        totalUnits += 1
+                    end
+                else
+                    table.insert(ops, {
+                        kind   = item.tradeKind,
+                        id     = item.id,
+                        selKey = item.id,
+                        qty    = 1,
+                        name   = item.name,
+                        tab    = tName,
+                    })
+                    totalUnits += 1
+                end
+            end
+        end
+    end
+    return ops, totalUnits
+end
+
+local function startSelectedQueueTrade(onlyTab)
+    if State.running then
+        showToast("Auto Trade đang chạy rồi!", Color3.fromRGB(255, 194, 84))
+        return
+    end
+    if not State.partnerId then
+        showToast("Hãy chọn người chơi muốn trade ở thanh trên trước!", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    local ops, totalUnits = buildQueueFromSelection(onlyTab)
+    if #ops == 0 then
+        showToast("Bạn chưa chọn vật phẩm hợp lệ nào" .. (onlyTab and (" ở tab " .. onlyTab) or "") .. "!", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    State.runToken += 1
+    local token = State.runToken
+    State.running          = true
+    State.runMode          = "QUEUE"
+    State.runUnitLabel     = onlyTab or "Vật phẩm"
+    State.verifiedTraded   = 0
+    State.targetTotal      = totalUnits
+    State.roundsDone       = 0
+    State.roundsExpected   = math.ceil(#ops / MAX_SLOTS_PER_TRADE)
+    State.currentRound     = 0
+    State.currentBatchSize = 0
+    State.currentBatchAdded = 0
+    State.currentBatchSlots = 0
+    State.startedAt        = os.clock()
+    State.errorCode        = nil
+    State.errorDetail      = nil
+
+    pushLog(
+        string.format(
+            "BẮT ĐẦU TRADE ĐÃ CHỌN (%s): %d slot / %d đơn vị (%d lượt) -> %s",
+            onlyTab or "Tất cả 4 tab", #ops, totalUnits, State.roundsExpected, tostring(State.partnerName)
+        ),
+        "info"
+    )
+    refreshAllUI()
+
+    local th = task.spawn(function()
+        local cursor = 1
+        while State.running and State.runToken == token and cursor <= #ops do
+            local batch = {}
+            local take = math.min(MAX_SLOTS_PER_TRADE, #ops - cursor + 1)
+            for i = 1, take do
+                table.insert(batch, ops[cursor])
+                cursor += 1
+            end
+
+            State.currentRound += 1
+            local ok = executeTradeRound(token, batch, nil)
+            if not ok then
+                return
+            end
+
+            -- Unselect individual items completed; clear group selection once queue finishes
+            for _, op in ipairs(batch) do
+                if op.tab and State.selected[op.tab] and op.selKey == op.id then
+                    State.selected[op.tab][op.id] = nil
+                end
+            end
+
+            if cursor <= #ops then
+                local waitEnd = os.clock() + Settings.roundDelay
+                while State.running and State.runToken == token and os.clock() < waitEnd do
+                    setStatus(
+                        "RUNNING",
+                        "CHUẨN BỊ LƯỢT TIẾP",
+                        string.format("Đã xác minh %d/%d %s — lượt #%d sau %.1fs...", State.verifiedTraded, State.targetTotal, State.runUnitLabel, State.currentRound + 1, math.max(0, waitEnd - os.clock()))
+                    )
+                    task.wait(0.15)
+                end
+            end
+        end
+
+        if State.running and State.runToken == token then
+            for _, op in ipairs(ops) do
+                if op.tab and State.selected[op.tab] and op.selKey then
+                    State.selected[op.tab][op.selKey] = nil
+                end
+            end
+            finishSuccess("HOÀN TẤT TRADE ĐÃ CHỌN")
+        end
+    end)
+    table.insert(State.threads, th)
+end
+
+--====================================================================
+--  ADD IN TRADE (BỎ THẲNG VÀO PHIÊN TRADE ĐANG MỞ — KHÔNG CẦN MỜI LẠI)
+--====================================================================
+local function getCurrentOfferState()
+    local y = State.session.you or {}
+    local used = 0
+    local idSet = {}
+    local stackSet = {}
+    for _, g in ipairs(y.gear or {}) do
+        used += 1
+        local gid = type(g) == "table" and g.id or g
+        if gid then idSet[gid] = true end
+    end
+    for _, p in ipairs(y.pets or {}) do
+        used += 1
+        local pid = type(p) == "table" and p.id or p
+        if pid then idSet[pid] = true end
+    end
+    for _, c in ipairs(y.chars or {}) do
+        used += 1
+        if c then idSet["char:" .. tostring(c)] = true end
+    end
+    for _, e in ipairs(y.eggs or {}) do
+        used += 1
+        if type(e) == "table" and e.k then stackSet[e.k] = true end
+    end
+    return used, math.max(0, MAX_SLOTS_PER_TRADE - used), idSet, stackSet
+end
+
+local function addInCurrentTrade(source)
+    if State.running or State.addingInTrade then
+        showToast("Đang xử lý giao dịch khác — vui lòng chờ!", Color3.fromRGB(255, 194, 84))
+        return
+    end
+    if not State.session.active then
+        syncExistingTradeSession()
+    end
+    if not State.session.active then
+        showToast("Bạn đang không ở trong phiên Trade nào! Hãy mở Trade trước.", Color3.fromRGB(255, 102, 118))
+        return
+    end
+
+    local usedSlots, freeSlots, inOfferIds, inOfferStacks = getCurrentOfferState()
+    local ops = {}
+
+    if source == "Bulk" then
+        if freeSlots <= 0 then
+            showToast("Khung Trade của bạn đã đủ 8/8 ô rồi!", Color3.fromRGB(255, 194, 84))
+            return
+        end
+        local pool = getBulkEligiblePool(BulkConfig.mode)
+        local req = math.max(1, math.floor(tonumber(BulkConfig.targetQty) or 1))
+        local cap = math.min(req, freeSlots)
+        for _, it in ipairs(pool) do
+            if #ops >= cap then break end
+            if not inOfferIds[it.id] then
+                table.insert(ops, { kind = it.tradeKind, id = it.id, qty = 1, name = it.name })
+            end
+        end
+        if #ops == 0 then
+            showToast("Không còn " .. BulkConfig.mode .. " khả dụng khớp bộ lọc để bỏ vào Trade!", Color3.fromRGB(255, 102, 118))
+            return
+        end
+    else
+        local allOps = buildQueueFromSelection(source)
+        if #allOps == 0 then
+            showToast("Hãy chọn ít nhất 1 vật phẩm ở tab " .. tostring(source) .. " trước!", Color3.fromRGB(255, 102, 118))
+            return
+        end
+        local remSlots = freeSlots
+        for _, op in ipairs(allOps) do
+            if op.kind == "egg" then
+                if inOfferStacks[op.id] or remSlots > 0 then
+                    if not inOfferStacks[op.id] then
+                        remSlots -= 1
+                        inOfferStacks[op.id] = true
+                    end
+                    table.insert(ops, op)
+                end
+            else
+                if remSlots > 0 and not inOfferIds[op.id] then
+                    remSlots -= 1
+                    inOfferIds[op.id] = true
+                    table.insert(ops, op)
+                end
+            end
+        end
+        if #ops == 0 then
+            showToast("Khung Trade đã đủ 8/8 ô hoặc các món chọn đều đã ở trong Trade!", Color3.fromRGB(255, 194, 84))
+            return
+        end
+    end
+
+    State.addingInTrade = true
+    State.session.failedLatch = false
+    State.session.failedMsg = nil
+    local addedUnits = 0
+    local addedSlots = 0
+    local totalUnitsReq = 0
+    for _, op in ipairs(ops) do
+        totalUnitsReq += (op.kind == "egg" and (op.qty or 1) or 1)
+    end
+
+    State.runUnitLabel = (source == "Bulk") and BulkConfig.mode or tostring(source)
+    State.targetTotal = totalUnitsReq
+    State.verifiedTraded = 0
+    State.currentRound = 1
+    State.roundsExpected = 1
+    State.currentBatchSlots = usedSlots
+    setStatus("ADDING", "ADD IN TRADE", string.format("Đang bỏ %d mục vào phiên Trade với %s...", totalUnitsReq, tostring(State.session.partner or "?")))
+
+    local th = task.spawn(function()
+        local errHit = nil
+        for _, op in ipairs(ops) do
+            if not State.alive or not State.session.active then
+                errHit = { label = "PHIÊN TRADE ĐÃ ĐÓNG", msg = State.session.lastEvMsg or "Phiên trade đã đóng trong lúc bỏ đồ" }
+                break
+            end
+            if State.session.failedLatch then
+                local cls = classifyTradeError(State.session.failedMsg)
+                errHit = { label = cls.label, msg = cls.msg }
+                break
+            end
+
+            -- Strict live check right before remote invoke (never add locked/equipped)
+            local fresh = getData()
+            local canAdd, _, failMsg, liveQty = false, nil, nil, op.qty or 1
+            if op.kind == "pet" then
+                canAdd, _, failMsg = checkPetEligible(fresh, op.id)
+            elseif op.kind == "gear" then
+                canAdd, _, failMsg = checkGearEligible(fresh, op.id)
+            elseif op.kind == "egg" then
+                local have
+                canAdd, have, _, failMsg = checkStackEligible(fresh, op.id)
+                if canAdd then liveQty = math.clamp(math.floor(op.qty or 1), 1, have) end
+            end
+
+            if canAdd then
+                local res, err
+                if op.kind == "egg" then
+                    res, err = invokeTrade("add", "egg", op.id, liveQty)
+                else
+                    res, err = invokeTrade("add", op.kind, op.id)
+                end
+                if res and res.ok then
+                    local delta = (op.kind == "egg") and liveQty or 1
+                    addedUnits += delta
+                    addedSlots += 1
+                    State.verifiedTraded = addedUnits
+                    State.currentBatchSlots = math.min(MAX_SLOTS_PER_TRADE, usedSlots + addedSlots)
+                    setStatus("ADDING", "ADD IN TRADE", string.format("Đã bỏ %d/%d %s vào Trade...", addedUnits, totalUnitsReq, State.runUnitLabel))
+                else
+                    local cls = classifyTradeError(err or "Server từ chối bỏ đồ")
+                    if cls.code == "OFFER_SLOTS_FULL" then
+                        pushLog("Add In Trade: đã đầy 8/8 ô trong phiên Trade.", "info")
+                        break
+                    elseif cls.code == "ITEM_BLOCKED" then
+                        pushLog("Add In Trade bỏ qua " .. tostring(op.name) .. ": " .. tostring(cls.msg), "warn")
+                    else
+                        errHit = { label = cls.label, msg = cls.msg }
+                        break
+                    end
+                end
+                task.wait(Settings.addStepDelay)
+            else
+                pushLog("Add In Trade bỏ qua " .. tostring(op.name) .. ": " .. tostring(failMsg), "warn")
+            end
+        end
+
+        State.addingInTrade = false
+        if errHit then
+            local msg = string.format("[%s] %s  |  Đã bỏ vào Trade: %d/%d %s", errHit.label, errHit.msg, addedUnits, totalUnitsReq, State.runUnitLabel)
+            setStatus("ERROR", "LỖI ADD IN TRADE", msg, "ADD_ERR", errHit.msg)
+            pushLog("Add In Trade lỗi: " .. msg, "err")
+            showToast("Lỗi Add In Trade: " .. errHit.label, Color3.fromRGB(255, 92, 112))
+            return
+        end
+
+        -- CHỈ tự bấm READY khi Auto Accept đang BẬT!
+        local readyNote = "Auto Accept đang TẮT — hãy tự bấm READY!"
+        if Settings.autoAcceptTrade and addedUnits > 0 and State.session.active and not State.session.youReady then
+            local rOk, rErr = invokeTrade("ready", true)
+            if rOk and rOk.ok then
+                readyNote = "Auto Accept ON — đã tự bấm READY!"
+            else
+                readyNote = "Không thể tự Ready: " .. tostring(rErr or "?")
+            end
+        end
+
+        local okMsg = string.format("ADD IN TRADE xong: +%d %s (%s)", addedUnits, State.runUnitLabel, readyNote)
+        setStatus("DONE", "ĐÃ BỎ VÀO TRADE", okMsg)
+        pushLog(okMsg, "ok")
+        showToast(string.format("Đã bỏ +%d %s vào Trade!", addedUnits, State.runUnitLabel), Color3.fromRGB(52, 224, 152))
+        refreshAllUI()
+    end)
+    table.insert(State.threads, th)
+end
+
+--====================================================================
+--  PREMIUM MODERN GUI (OBSIDIAN INDIGO + EMERALD VERIFICATION HUD)
+--====================================================================
+local THEME = {
+    bg          = Color3.fromRGB(11, 14, 23),
+    surface     = Color3.fromRGB(17, 22, 36),
+    card        = Color3.fromRGB(23, 29, 48),
+    cardHover   = Color3.fromRGB(30, 38, 62),
+    input       = Color3.fromRGB(13, 17, 29),
+    stroke      = Color3.fromRGB(44, 54, 84),
+    strokeLight = Color3.fromRGB(72, 86, 130),
+    accent      = Color3.fromRGB(124, 92, 255),
+    accent2     = Color3.fromRGB(76, 201, 240),
+    green       = Color3.fromRGB(46, 229, 157),
+    greenDark   = Color3.fromRGB(18, 76, 56),
+    amber       = Color3.fromRGB(255, 184, 77),
+    amberDark   = Color3.fromRGB(82, 56, 22),
+    red         = Color3.fromRGB(255, 90, 110),
+    redDark     = Color3.fromRGB(88, 24, 36),
+    gold        = Color3.fromRGB(255, 212, 92),
+    text        = Color3.fromRGB(240, 244, 255),
+    subText     = Color3.fromRGB(154, 166, 198),
+    dimText     = Color3.fromRGB(108, 120, 152),
+    white       = Color3.new(1, 1, 1),
+}
+
+local function mk(cls, props, parent)
+    local inst = Instance.new(cls)
+    for k, v in pairs(props or {}) do
+        inst[k] = v
+    end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+local function addCorner(parent, r)
+    return mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, parent)
+end
+
+local function addStroke(parent, col, thick, trans)
+    return mk("UIStroke", {
+        Color = col or THEME.stroke,
+        Thickness = thick or 1,
+        Transparency = trans or 0,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, parent)
+end
+
+local function addGrad(parent, c1, c2, rot)
+    return mk("UIGradient", {
+        Color = ColorSequence.new(c1, c2),
+        Rotation = rot or 0,
+    }, parent)
+end
+
+local function tweenProp(inst, goal, dur)
+    pcall(function()
+        TweenService:Create(inst, TweenInfo.new(dur or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), goal):Play()
+    end)
+end
+
+local function makeButton(props, parent, onClick)
+    local baseCol = props.BackgroundColor3 or THEME.card
+    local hoverCol = props._hoverColor or Color3.new(
+        math.min(1, baseCol.R * 1.18 + 0.03),
+        math.min(1, baseCol.G * 1.18 + 0.03),
+        math.min(1, baseCol.B * 1.18 + 0.03)
+    )
+    local radius = props._radius or 8
+    local strokeCol = props._stroke
+    props._hoverColor = nil
+    props._radius = nil
+    props._stroke = nil
+
+    props.AutoButtonColor = false
+    props.Font = props.Font or Enum.Font.GothamBold
+    props.TextColor3 = props.TextColor3 or THEME.text
+    props.BorderSizePixel = 0
+
+    local btn = mk("TextButton", props, parent)
+    addCorner(btn, radius)
+    if strokeCol then addStroke(btn, strokeCol, 1, 0.25) end
+
+    btn.MouseEnter:Connect(function()
+        if btn.Active then tweenProp(btn, { BackgroundColor3 = hoverCol }, 0.12) end
+    end)
+    btn.MouseLeave:Connect(function()
+        if btn.Active then tweenProp(btn, { BackgroundColor3 = baseCol }, 0.14) end
+    end)
+    if onClick then
+        btn.Activated:Connect(onClick)
+    end
+    return btn, function(newBase)
+        baseCol = newBase
+        hoverCol = Color3.new(
+            math.min(1, newBase.R * 1.18 + 0.03),
+            math.min(1, newBase.G * 1.18 + 0.03),
+            math.min(1, newBase.B * 1.18 + 0.03)
+        )
+        btn.BackgroundColor3 = newBase
+    end
+end
+
+local function makeTogglePill(parent, text, initVal, pos, size, onToggle)
+    local val = initVal == true
+    local holder = mk("TextButton", {
+        AutoButtonColor = false,
+        BackgroundColor3 = val and Color3.fromRGB(24, 54, 54) or THEME.card,
+        BorderSizePixel = 0,
+        Position = pos,
+        Size = size,
+        Text = "",
+    }, parent)
+    addCorner(holder, 8)
+    local st = addStroke(holder, val and THEME.green or THEME.stroke, 1, val and 0.2 or 0.1)
+
+    local dot = mk("Frame", {
+        Size = UDim2.fromOffset(10, 10),
+        Position = UDim2.new(0, 9, 0.5, 0),
+        AnchorPoint = Vector2.new(0, 0.5),
+        BackgroundColor3 = val and THEME.green or THEME.dimText,
+        BorderSizePixel = 0,
+    }, holder)
+    addCorner(dot, 5)
+
+    local lbl = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.new(0, 24, 0, 0),
+        Size = UDim2.new(1, -28, 1, 0),
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextColor3 = val and THEME.text or THEME.subText,
+        Text = text,
+    }, holder)
+
+    local function setVisual(v)
+        val = v == true
+        tweenProp(holder, { BackgroundColor3 = val and Color3.fromRGB(24, 54, 54) or THEME.card }, 0.14)
+        tweenProp(dot, { BackgroundColor3 = val and THEME.green or THEME.dimText }, 0.14)
+        st.Color = val and THEME.green or THEME.stroke
+        lbl.TextColor3 = val and THEME.text or THEME.subText
+    end
+
+    holder.Activated:Connect(function()
+        setVisual(not val)
+        if onToggle then onToggle(val) end
+    end)
+
+    return holder, setVisual
+end
+
+-- Build ScreenGui
+ensureHighIdentity()
+local guiParent = CoreGui
+if type(gethui) == "function" then
+    local ok, h = pcall(gethui)
+    if ok and h then guiParent = h end
+end
+if not pcall(function() return guiParent.Name end) then
+    guiParent = LP:WaitForChild("PlayerGui")
+end
+
+local oldGui = guiParent:FindFirstChild("CatHub_AutoTrade_UI")
+if oldGui then pcall(function() oldGui:Destroy() end) end
+
+local ScreenGui = mk("ScreenGui", {
+    Name = "CatHub_AutoTrade_UI",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    DisplayOrder = 95,
+}, guiParent)
+
+-- Responsive root UIScale
+local MainScale = mk("UIScale", { Scale = 1 })
+local function updateResponsiveScale()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local s = math.min(1, math.min((vp.X - 32) / 800, (vp.Y - 32) / 620))
+    MainScale.Scale = math.clamp(s, 0.62, 1)
+end
+
+-- Toast container (top-center)
+local ToastBox = mk("Frame", {
+    Name = "Toast",
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, -60),
+    Size = UDim2.fromOffset(470, 38),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 200,
+}, ScreenGui)
+addCorner(ToastBox, 10)
+local ToastStroke = addStroke(ToastBox, THEME.accent2, 1.5, 0.1)
+local ToastLabel = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Size = UDim2.new(1, -24, 1, 0),
+    Position = UDim2.fromOffset(12, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = THEME.text,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Text = "",
+    ZIndex = 201,
+}, ToastBox)
+
+local toastSeq = 0
+showToast = function(msg, col)
+    toastSeq += 1
+    local mySeq = toastSeq
+    ToastLabel.Text = tostring(msg)
+    ToastStroke.Color = col or THEME.accent2
+    ToastLabel.TextColor3 = col or THEME.text
+    ToastBox.Visible = true
+    ToastBox.Position = UDim2.new(0.5, 0, 0, -50)
+    tweenProp(ToastBox, { Position = UDim2.new(0.5, 0, 0, 18) }, 0.22)
+    task.delay(3.2, function()
+        if toastSeq == mySeq and ToastBox.Parent then
+            tweenProp(ToastBox, { Position = UDim2.new(0.5, 0, 0, -55) }, 0.22)
+            task.delay(0.24, function()
+                if toastSeq == mySeq and ToastBox.Parent then ToastBox.Visible = false end
+            end)
+        end
+    end)
+end
+
+-- Floating Minimized Pill
+local MiniPill = mk("TextButton", {
+    Name = "MiniPill",
+    AutoButtonColor = false,
+    Visible = false,
+    AnchorPoint = Vector2.new(0.5, 0),
+    Position = UDim2.new(0.5, 0, 0, 16),
+    Size = UDim2.fromOffset(290, 38),
+    BackgroundColor3 = THEME.bg,
+    BorderSizePixel = 0,
+    Text = "",
+    ZIndex = 90,
+}, ScreenGui)
+addCorner(MiniPill, 19)
+local MiniStroke = addStroke(MiniPill, THEME.accent, 1.5, 0.1)
+local MiniDot = mk("Frame", {
+    Size = UDim2.fromOffset(10, 10),
+    Position = UDim2.new(0, 14, 0.5, 0),
+    AnchorPoint = Vector2.new(0, 0.5),
+    BackgroundColor3 = THEME.accent2,
+    BorderSizePixel = 0,
+    ZIndex = 91,
+}, MiniPill)
+addCorner(MiniDot, 5)
+local MiniText = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(32, 0),
+    Size = UDim2.new(1, -44, 1, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = THEME.text,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "CAT TRADE  |  SẴN SÀNG",
+    ZIndex = 91,
+}, MiniPill)
+
+-- Main Window Shell (780 x 600)
+local Main = mk("Frame", {
+    Name = "Main",
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5),
+    Size = UDim2.fromOffset(780, 600),
+    BackgroundColor3 = THEME.bg,
+    BorderSizePixel = 0,
+    ClipsDescendants = false,
+}, ScreenGui)
+MainScale.Parent = Main
+addCorner(Main, 14)
+addStroke(Main, THEME.stroke, 1.5, 0)
+updateResponsiveScale()
+if workspace.CurrentCamera then
+    addConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), updateResponsiveScale)
+end
+
+-- Subtle top accent glow bar
+local TopGlow = mk("Frame", {
+    Name = "TopGlow",
+    Position = UDim2.fromOffset(18, 0),
+    Size = UDim2.new(1, -36, 0, 2),
+    BackgroundColor3 = THEME.white,
+    BorderSizePixel = 0,
+    ZIndex = 5,
+}, Main)
+addGrad(TopGlow, THEME.accent, THEME.accent2, 0)
+
+--// HEADER BAR (48px)
+local Header = mk("Frame", {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 48),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Main)
+addCorner(Header, 14)
+-- Mask bottom corners of header
+mk("Frame", {
+    Position = UDim2.new(0, 0, 1, -12),
+    Size = UDim2.new(1, 0, 0, 12),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Header)
+mk("Frame", {
+    Position = UDim2.new(0, 0, 1, -1),
+    Size = UDim2.new(1, 0, 0, 1),
+    BackgroundColor3 = THEME.stroke,
+    BorderSizePixel = 0,
+}, Header)
+
+local BrandPill = mk("Frame", {
+    Position = UDim2.fromOffset(14, 11),
+    Size = UDim2.fromOffset(74, 26),
+    BackgroundColor3 = THEME.white,
+    BorderSizePixel = 0,
+}, Header)
+addCorner(BrandPill, 7)
+addGrad(BrandPill, THEME.accent, THEME.accent2, 25)
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Size = UDim2.fromScale(1, 1),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextColor3 = THEME.white,
+    Text = "CAT HUB",
+}, BrandPill)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(98, 6),
+    Size = UDim2.fromOffset(250, 20),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 15,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.text,
+    Text = "AUTO TRADE PRO",
+}, Header)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(98, 26),
+    Size = UDim2.fromOffset(320, 16),
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.subText,
+    Text = "Anime Pixel Legends  •  Chặn khóa & đang mang  •  8 slot/lượt",
+}, Header)
+
+local BtnRefreshTop = makeButton({
+    Position = UDim2.new(1, -162, 0, 10),
+    Size = UDim2.fromOffset(82, 28),
+    BackgroundColor3 = THEME.card,
+    TextSize = 11,
+    Text = "LÀM MỚI",
+    _stroke = THEME.stroke,
+}, Header, function()
+    refreshServerPlayers(false)
+    scanInventory()
+    refreshAllUI()
+    showToast("Đã đồng bộ kho & danh sách người chơi!", THEME.accent2)
+end)
+
+local BtnMin = makeButton({
+    Position = UDim2.new(1, -74, 0, 10),
+    Size = UDim2.fromOffset(28, 28),
+    BackgroundColor3 = THEME.card,
+    TextSize = 15,
+    Text = "-",
+    _stroke = THEME.stroke,
+}, Header, function()
+    State.minimized = true
+    Main.Visible = false
+    MiniPill.Visible = true
+end)
+
+local BtnClose = makeButton({
+    Position = UDim2.new(1, -40, 0, 10),
+    Size = UDim2.fromOffset(28, 28),
+    BackgroundColor3 = THEME.redDark,
+    TextColor3 = THEME.red,
+    TextSize = 13,
+    Text = "X",
+    _stroke = THEME.red,
+}, Header, function()
+    if type(GENV.CatHub_AutoTrade_Cleanup) == "function" then
+        pcall(GENV.CatHub_AutoTrade_Cleanup)
+    end
+end)
+
+MiniPill.Activated:Connect(function()
+    State.minimized = false
+    MiniPill.Visible = false
+    Main.Visible = true
+end)
+
+-- Drag logic for Main window (via Header) and MiniPill
+local function enableDrag(handle, target)
+    local dragging = false
+    local dragStart, startPos
+    handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = target.Position
+        end
+    end)
+    addConn(UserInputService.InputChanged, function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local delta = inp.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    addConn(UserInputService.InputEnded, function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+enableDrag(Header, Main)
+enableDrag(MiniPill, MiniPill)
+
+--// PARTNER & QUICK CONTROLS BAR (y = 56, h = 38)
+local PartnerBar = mk("Frame", {
+    Name = "PartnerBar",
+    Position = UDim2.fromOffset(14, 56),
+    Size = UDim2.new(1, -28, 0, 38),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Main)
+addCorner(PartnerBar, 10)
+addStroke(PartnerBar, THEME.stroke, 1, 0.2)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(12, 0),
+    Size = UDim2.fromOffset(82, 38),
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.subText,
+    Text = "ĐỐI PHƯƠNG",
+}, PartnerBar)
+
+local PartnerSelectBtn = makeButton({
+    Position = UDim2.fromOffset(94, 5),
+    Size = UDim2.fromOffset(230, 28),
+    BackgroundColor3 = THEME.input,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextSize = 12,
+    Text = "  Chọn người chơi trong server  v",
+    _stroke = THEME.strokeLight,
+}, PartnerBar)
+
+local PartnerRefreshBtn = makeButton({
+    Position = UDim2.fromOffset(328, 5),
+    Size = UDim2.fromOffset(42, 28),
+    BackgroundColor3 = THEME.card,
+    TextSize = 10,
+    TextColor3 = THEME.accent2,
+    Text = "TẢI",
+    _stroke = THEME.stroke,
+}, PartnerBar, function()
+    refreshServerPlayers(false)
+    refreshAllUI()
+end)
+
+makeTogglePill(PartnerBar, "Auto Accept", Settings.autoAcceptTrade, UDim2.fromOffset(376, 5), UDim2.fromOffset(122, 28), function(v)
+    Settings.autoAcceptTrade = v
+    pushLog("Auto Accept (tự Ready khi gửi trade): " .. (v and "BẬT" or "TẮT"), "info")
+end)
+
+makeTogglePill(PartnerBar, "Ready nhận trade", Settings.autoReadyReceiver, UDim2.fromOffset(504, 5), UDim2.fromOffset(162, 28), function(v)
+    Settings.autoReadyReceiver = v
+    pushLog("Ready nhận trade (tự nhận mời & Ready): " .. (v and "BẬT" or "TẮT"), "info")
+end)
+
+local PartnerCountLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(1, -66, 0, 0),
+    Size = UDim2.fromOffset(58, 38),
+    Font = Enum.Font.GothamBold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    TextColor3 = THEME.dimText,
+    Text = "0 online",
+}, PartnerBar)
+
+-- Partner Dropdown Overlay (ZIndex 80)
+local PartnerDrop = mk("Frame", {
+    Name = "PartnerDropdown",
+    Visible = false,
+    Position = UDim2.fromOffset(110, 96),
+    Size = UDim2.fromOffset(310, 250),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+    ZIndex = 80,
+}, Main)
+addCorner(PartnerDrop, 10)
+addStroke(PartnerDrop, THEME.accent, 1.5, 0.15)
+
+local PartnerSearchBox = mk("TextBox", {
+    Position = UDim2.fromOffset(8, 8),
+    Size = UDim2.new(1, -16, 0, 28),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    Font = Enum.Font.Gotham,
+    TextSize = 12,
+    TextColor3 = THEME.text,
+    PlaceholderColor3 = THEME.dimText,
+    PlaceholderText = "Tìm tên người chơi...",
+    Text = "",
+    ClearTextOnFocus = false,
+    ZIndex = 81,
+}, PartnerDrop)
+addCorner(PartnerSearchBox, 7)
+addStroke(PartnerSearchBox, THEME.stroke, 1, 0.2)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, PartnerSearchBox)
+
+local PartnerScroll = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(8, 42),
+    Size = UDim2.new(1, -16, 1, -50),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = THEME.accent,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    ZIndex = 81,
+}, PartnerDrop)
+mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, PartnerScroll)
+
+local function rebuildPartnerDropdown()
+    for _, c in ipairs(PartnerScroll:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+    local q = string.lower(PartnerSearchBox.Text or "")
+    local count = 0
+    for idx, p in ipairs(State.serverPlayers) do
+        if q == "" or string.lower(tostring(p.name)):find(q, 1, true) then
+            count += 1
+            local isSel = (State.partnerId == p.id)
+            local tag = p.locked and " [KHÓA TRADE]" or (p.busy and " [ĐANG TRADE]" or "")
+            local row = makeButton({
+                LayoutOrder = idx,
+                Size = UDim2.new(1, -4, 0, 32),
+                BackgroundColor3 = isSel and Color3.fromRGB(40, 34, 78) or THEME.card,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextSize = 12,
+                TextColor3 = p.locked and THEME.red or (p.busy and THEME.amber or THEME.text),
+                Text = string.format("  %s  (Lv %d)%s", tostring(p.name), tonumber(p.level) or 0, tag),
+                ZIndex = 82,
+                _stroke = isSel and THEME.accent or THEME.stroke,
+            }, PartnerScroll, function()
+                State.partnerId = p.id
+                State.partnerName = p.name
+                State.dropdownOpen = false
+                PartnerDrop.Visible = false
+                PartnerSelectBtn.Text = string.format("  @%s (Lv %d)  v", tostring(p.name), tonumber(p.level) or 0)
+                pushLog("Đã chọn đối phương: " .. tostring(p.name) .. " (ID " .. tostring(p.id) .. ")", "info")
+                refreshStatusCard()
+            end)
+            row.TextTruncate = Enum.TextTruncate.AtEnd
+        end
+    end
+    if count == 0 then
+        mk("TextLabel", {
+            Size = UDim2.new(1, 0, 0, 36),
+            BackgroundTransparency = 1,
+            Font = Enum.Font.Gotham,
+            TextSize = 12,
+            TextColor3 = THEME.dimText,
+            Text = "Không tìm thấy người chơi nào trong server",
+            ZIndex = 82,
+        }, PartnerScroll)
+    end
+    PartnerCountLbl.Text = tostring(#State.serverPlayers) .. " online"
+end
+
+PartnerSelectBtn.Activated:Connect(function()
+    State.dropdownOpen = not State.dropdownOpen
+    if State.dropdownOpen then
+        refreshServerPlayers(true)
+        rebuildPartnerDropdown()
+    end
+    PartnerDrop.Visible = State.dropdownOpen
+end)
+PartnerSearchBox:GetPropertyChangedSignal("Text"):Connect(rebuildPartnerDropdown)
+
+--// ALWAYS-VISIBLE VERIFICATION STATUS CARD (y = 102, h = 92)
+local StatusCard = mk("Frame", {
+    Name = "VerificationStatusCard",
+    Position = UDim2.fromOffset(14, 102),
+    Size = UDim2.new(1, -28, 0, 92),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Main)
+addCorner(StatusCard, 12)
+local StatusCardStroke = addStroke(StatusCard, THEME.stroke, 1.2, 0.1)
+
+-- Row 1: Phase Badge + Counter + Round Pill + Emergency Stop
+local StatusBadgeBg = mk("Frame", {
+    Position = UDim2.fromOffset(12, 10),
+    Size = UDim2.fromOffset(154, 24),
+    BackgroundColor3 = THEME.card,
+    BorderSizePixel = 0,
+}, StatusCard)
+addCorner(StatusBadgeBg, 6)
+local StatusBadgeStroke = addStroke(StatusBadgeBg, THEME.accent2, 1, 0.2)
+local StatusBadgeLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Size = UDim2.fromScale(1, 1),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 11,
+    TextColor3 = THEME.accent2,
+    Text = "SẴN SÀNG",
+}, StatusBadgeBg)
+
+local VerifiedCounterLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(176, 8),
+    Size = UDim2.fromOffset(270, 26),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 15,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.text,
+    Text = "XÁC MINH: 0 / 0",
+}, StatusCard)
+
+local RoundInfoLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(1, -292, 0, 10),
+    Size = UDim2.fromOffset(180, 24),
+    Font = Enum.Font.GothamSemibold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    TextColor3 = THEME.subText,
+    Text = "Lượt: 0/0  •  Slot: 0/8",
+}, StatusCard)
+
+local BtnEmergencyStop = makeButton({
+    Position = UDim2.new(1, -104, 0, 9),
+    Size = UDim2.fromOffset(92, 26),
+    BackgroundColor3 = THEME.redDark,
+    TextColor3 = THEME.red,
+    TextSize = 11,
+    Text = "DỪNG NGAY",
+    Visible = false,
+    _stroke = THEME.red,
+}, StatusCard, stopByUser)
+
+-- Row 2: Progress Bar (y = 42, h = 10)
+local ProgTrack = mk("Frame", {
+    Position = UDim2.fromOffset(12, 42),
+    Size = UDim2.new(1, -78, 0, 10),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, StatusCard)
+addCorner(ProgTrack, 5)
+addStroke(ProgTrack, THEME.stroke, 1, 0.4)
+
+local ProgFill = mk("Frame", {
+    Size = UDim2.fromScale(0, 1),
+    BackgroundColor3 = THEME.white,
+    BorderSizePixel = 0,
+}, ProgTrack)
+addCorner(ProgFill, 5)
+local ProgGrad = addGrad(ProgFill, THEME.accent, THEME.green, 0)
+
+local ProgPctLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.new(1, -60, 0, 38),
+    Size = UDim2.fromOffset(48, 18),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    TextColor3 = THEME.green,
+    Text = "0%",
+}, StatusCard)
+
+-- Row 3: Live Headline / Detailed Error Box (y = 58, h = 26)
+local StatusMsgBg = mk("Frame", {
+    Position = UDim2.fromOffset(12, 58),
+    Size = UDim2.new(1, -24, 0, 26),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+}, StatusCard)
+addCorner(StatusMsgBg, 6)
+local StatusMsgLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(1, -20, 1, 0),
+    Font = Enum.Font.GothamSemibold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    TextColor3 = THEME.subText,
+    Text = State.statusHeadline,
+}, StatusMsgBg)
+
+refreshStatusCard = function()
+    local phase = State.statusPhase
+    local accentCol = THEME.accent2
+    local bgCol = THEME.card
+    local msgBg = THEME.input
+    local msgCol = THEME.subText
+
+    if phase == "DONE" then
+        accentCol = THEME.green
+        bgCol = THEME.greenDark
+        msgBg = Color3.fromRGB(16, 44, 36)
+        msgCol = THEME.green
+    elseif phase == "ERROR" then
+        accentCol = THEME.red
+        bgCol = THEME.redDark
+        msgBg = Color3.fromRGB(52, 18, 26)
+        msgCol = Color3.fromRGB(255, 138, 150)
+    elseif phase == "STOPPED" then
+        accentCol = THEME.amber
+        bgCol = THEME.amberDark
+        msgCol = THEME.amber
+    elseif phase == "RUNNING" or phase == "INVITING" or phase == "ADDING" or phase == "WAITING" then
+        accentCol = THEME.accent
+        bgCol = Color3.fromRGB(36, 28, 72)
+        msgCol = THEME.text
+    end
+
+    StatusBadgeBg.BackgroundColor3 = bgCol
+    StatusBadgeStroke.Color = accentCol
+    StatusBadgeLbl.TextColor3 = accentCol
+    StatusBadgeLbl.Text = tostring(State.statusBadge)
+    StatusCardStroke.Color = (phase == "ERROR" or phase == "DONE") and accentCol or THEME.stroke
+
+    StatusMsgBg.BackgroundColor3 = msgBg
+    StatusMsgLbl.TextColor3 = msgCol
+    StatusMsgLbl.Text = tostring(State.statusHeadline)
+
+    local target = State.targetTotal
+    local done = State.verifiedTraded
+    local pct = target > 0 and math.clamp(done / target, 0, 1) or 0
+    VerifiedCounterLbl.Text = string.format("XÁC MINH: %s / %s %s", fmtCommas(done), fmtCommas(target), string.upper(State.runUnitLabel))
+    RoundInfoLbl.Text = string.format(
+        "Lượt: %d/%d  •  Ô: %d/8",
+        State.currentRound,
+        math.max(State.roundsExpected, State.currentRound),
+        math.min(MAX_SLOTS_PER_TRADE, State.currentBatchSlots)
+    )
+    ProgPctLbl.Text = string.format("%d%%", math.floor(pct * 100 + 0.5))
+    ProgPctLbl.TextColor3 = (phase == "ERROR") and THEME.red or THEME.green
+    tweenProp(ProgFill, { Size = UDim2.fromScale(pct, 1) }, 0.22)
+    ProgGrad.Color = (phase == "ERROR")
+        and ColorSequence.new(THEME.red, THEME.amber)
+        or ColorSequence.new(THEME.accent, THEME.green)
+
+    BtnEmergencyStop.Visible = State.running
+
+    -- Sync minimized pill too
+    MiniDot.BackgroundColor3 = accentCol
+    MiniStroke.Color = accentCol
+    MiniText.Text = string.format("CAT TRADE  |  %s  |  %d/%d", tostring(State.statusBadge), done, target)
+end
+
+--// NAVIGATION TABS BAR (y = 202, h = 34)
+local TAB_DEFS = {
+    { id = "Bulk", label = "AUTO BULK" },
+    { id = "Hero", label = "HERO" },
+    { id = "Pet",  label = "PET" },
+    { id = "Gear", label = "GEAR" },
+    { id = "Egg",  label = "EGG" },
+    { id = "Log",  label = "NHẬT KÝ & CÀI ĐẶT" },
+}
+
+local TabBar = mk("Frame", {
+    Name = "TabBar",
+    Position = UDim2.fromOffset(14, 202),
+    Size = UDim2.new(1, -28, 0, 34),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Main)
+addCorner(TabBar, 10)
+addStroke(TabBar, THEME.stroke, 1, 0.25)
+mk("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    Padding = UDim.new(0, 4),
+    VerticalAlignment = Enum.VerticalAlignment.Center,
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, TabBar)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, TabBar)
+
+local TabButtons = {}
+local TabPages = {}
+
+local ContentHolder = mk("Frame", {
+    Name = "ContentHolder",
+    Position = UDim2.fromOffset(14, 242),
+    Size = UDim2.new(1, -28, 1, -296),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+    ClipsDescendants = true,
+}, Main)
+addCorner(ContentHolder, 12)
+addStroke(ContentHolder, THEME.stroke, 1, 0.2)
+
+local BulkItemDrop = nil
+
+local function switchTab(tabId)
+    State.activeTab = tabId
+    State.dropdownOpen = false
+    State.bulkDropOpen = false
+    PartnerDrop.Visible = false
+    if BulkItemDrop then BulkItemDrop.Visible = false end
+    for id, info in pairs(TabButtons) do
+        local on = (id == tabId)
+        info.setBg(on and THEME.accent or THEME.surface)
+        info.btn.TextColor3 = on and THEME.white or THEME.subText
+    end
+    for id, page in pairs(TabPages) do
+        page.Visible = (id == tabId)
+    end
+    refreshAllUI()
+end
+
+for idx, def in ipairs(TAB_DEFS) do
+    local w = (def.id == "Log") and 166 or ((def.id == "Bulk") and 126 or 108)
+    local btn, setBg = makeButton({
+        LayoutOrder = idx,
+        Size = UDim2.fromOffset(w, 26),
+        BackgroundColor3 = (def.id == State.activeTab) and THEME.accent or THEME.surface,
+        TextColor3 = (def.id == State.activeTab) and THEME.white or THEME.subText,
+        TextSize = 11,
+        Text = def.label,
+        _radius = 7,
+    }, TabBar, function()
+        switchTab(def.id)
+    end)
+    TabButtons[def.id] = { btn = btn, setBg = setBg }
+
+    local page = mk("Frame", {
+        Name = "Page_" .. def.id,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        Visible = (def.id == State.activeTab),
+    }, ContentHolder)
+    TabPages[def.id] = page
+end
+
+--// BOTTOM ACTION FOOTER (y = 1 - 46, h = 38)
+local Footer = mk("Frame", {
+    Name = "Footer",
+    Position = UDim2.new(0, 14, 1, -46),
+    Size = UDim2.new(1, -28, 0, 38),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+}, Main)
+addCorner(Footer, 10)
+addStroke(Footer, THEME.stroke, 1, 0.2)
+
+local FooterSummaryLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(12, 0),
+    Size = UDim2.new(1, -240, 1, 0),
+    Font = Enum.Font.GothamSemibold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.subText,
+    Text = "Đã chọn: Hero 0  •  Pet 0  •  Gear 0  •  Egg 0",
+}, Footer)
+
+local BtnTradeAllSelected = makeButton({
+    Position = UDim2.new(1, -218, 0, 5),
+    Size = UDim2.fromOffset(210, 28),
+    BackgroundColor3 = THEME.accent,
+    TextColor3 = THEME.white,
+    TextSize = 11,
+    Text = "TRADE TẤT CẢ ĐÃ CHỌN (4 TAB)",
+    _radius = 7,
+}, Footer, function()
+    startSelectedQueueTrade(nil)
+end)
+
+--====================================================================
+--  PAGE 1: AUTO BULK (GỌN GÀNG: CHỌN PET/GEAR -> DROPDOWN SEC/DIVINE -> TIER -> SL)
+--====================================================================
+local BulkPage = TabPages.Bulk
+
+-- Left config card
+local BulkLeft = mk("Frame", {
+    Position = UDim2.fromOffset(12, 10),
+    Size = UDim2.new(0.54, -18, 1, -20),
+    BackgroundColor3 = THEME.card,
+    BorderSizePixel = 0,
+}, BulkPage)
+addCorner(BulkLeft, 10)
+addStroke(BulkLeft, THEME.stroke, 1, 0.2)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(14, 10),
+    Size = UDim2.new(1, -28, 0, 18),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.text,
+    Text = "CẤU HÌNH AUTO TRADE (8 CÁI / LƯỢT)",
+}, BulkLeft)
+
+-- Row 1: Mode selector PET vs GEAR (y = 34, h = 32)
+local BulkModePetBtn, setBulkPetBg = makeButton({
+    Position = UDim2.fromOffset(14, 34),
+    Size = UDim2.new(0.5, -18, 0, 32),
+    BackgroundColor3 = THEME.accent,
+    TextSize = 12,
+    Text = "PET",
+    _stroke = THEME.accent2,
+}, BulkLeft)
+
+local BulkModeGearBtn, setBulkGearBg = makeButton({
+    Position = UDim2.new(0.5, 4, 0, 34),
+    Size = UDim2.new(0.5, -18, 0, 32),
+    BackgroundColor3 = THEME.input,
+    TextColor3 = THEME.subText,
+    TextSize = 12,
+    Text = "GEAR",
+    _stroke = THEME.stroke,
+}, BulkLeft)
+
+-- Row 2: Clean Secret / Divine Item Dropdown Selector (y = 74, h = 32)
+local BulkItemBtn = makeButton({
+    Position = UDim2.fromOffset(14, 74),
+    Size = UDim2.new(1, -28, 0, 32),
+    BackgroundColor3 = THEME.input,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextSize = 11,
+    TextColor3 = THEME.gold,
+    Text = "  VẬT PHẨM: TẤT CẢ (SEC / DIVINE / KHÁC)  v",
+    _stroke = THEME.strokeLight,
+}, BulkLeft)
+BulkItemBtn.TextTruncate = Enum.TextTruncate.AtEnd
+
+-- Floating Item Dropdown Overlay (parented to Main so it never clips!)
+BulkItemDrop = mk("Frame", {
+    Name = "BulkItemDropdown",
+    Visible = false,
+    Position = UDim2.fromOffset(40, 358),
+    Size = UDim2.fromOffset(374, 224),
+    BackgroundColor3 = THEME.surface,
+    BorderSizePixel = 0,
+    ZIndex = 92,
+}, Main)
+addCorner(BulkItemDrop, 10)
+addStroke(BulkItemDrop, THEME.accent, 1.5, 0.1)
+
+local BulkDropFilterBar = mk("Frame", {
+    Position = UDim2.fromOffset(8, 8),
+    Size = UDim2.new(1, -16, 0, 26),
+    BackgroundTransparency = 1,
+    ZIndex = 93,
+}, BulkItemDrop)
+local BulkDropFilterBtns = {}
+local dropFilterDefs = {
+    { id = "ALL",    lbl = "TẤT CẢ", w = 74 },
+    { id = "DIVINE", lbl = "DIVINE", w = 86 },
+    { id = "SECRET", lbl = "SECRET", w = 86 },
+    { id = "OTHER",  lbl = "KHÁC",   w = 74 },
+}
+do
+    local dx = 0
+    for _, df in ipairs(dropFilterDefs) do
+        local fb, setFBg = makeButton({
+            Position = UDim2.fromOffset(dx, 0),
+            Size = UDim2.fromOffset(df.w, 24),
+            BackgroundColor3 = (BulkConfig.dropFilter == df.id) and THEME.accent or THEME.card,
+            TextColor3 = (BulkConfig.dropFilter == df.id) and THEME.white or THEME.subText,
+            TextSize = 10,
+            Text = df.lbl,
+            ZIndex = 94,
+            _radius = 6,
+        }, BulkDropFilterBar)
+        BulkDropFilterBtns[df.id] = { btn = fb, setBg = setFBg }
+        dx = dx + df.w + 6
+    end
+end
+
+local BulkDropScroll = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(8, 38),
+    Size = UDim2.new(1, -16, 1, -46),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = THEME.accent,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.fromOffset(0, 0),
+    ZIndex = 93,
+}, BulkItemDrop)
+addCorner(BulkDropScroll, 7)
+mk("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, BulkDropScroll)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4), PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4) }, BulkDropScroll)
+
+local function rebuildBulkItemDropdown()
+    for _, c in ipairs(BulkDropScroll:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+    for fid, info in pairs(BulkDropFilterBtns) do
+        local on = (fid == BulkConfig.dropFilter)
+        info.setBg(on and THEME.accent or THEME.card)
+        info.btn.TextColor3 = on and THEME.white or THEME.subText
+    end
+
+    scanInventory()
+    local mode = BulkConfig.mode
+    local isGear = (mode == "Gear")
+    local raw = isGear and State.inv.Gear.rawEligible or State.inv.Pet.rawEligible
+    local divineR = isGear and 8 or 6
+    local secretR = isGear and 7 or 5
+
+    -- Count live bag items matching current tierFilter per itemKey
+    local bagCounts = {}
+    local bagMeta = {}
+    local totalMatching = 0
+    for _, it in ipairs(raw) do
+        local k = isGear and it.gearType or it.petKey
+        if k then
+            if not bagMeta[k] then
+                bagMeta[k] = { key = k, name = it.cleanName or it.name, rarity = it.rarityNum, color = it.color }
+            end
+            if matchesTierFilter(it.gradeId, BulkConfig.tierFilter) then
+                bagCounts[k] = (bagCounts[k] or 0) + 1
+                totalMatching += 1
+            end
+        end
+    end
+
+    -- Collect full catalog of Divine & Secret items from Equip.Defs / Pets.Defs + any Other owned in bag
+    local catalog = { DIVINE = {}, SECRET = {}, OTHER = {} }
+    local seen = {}
+    local defsTbl = isGear and (Equip and Equip.Defs) or (Pets and Pets.Defs)
+    if type(defsTbl) == "table" then
+        for k, def in pairs(defsTbl) do
+            local r = tonumber(isGear and def.r or def.rarity) or 0
+            local nm = string.upper(tostring(def.name or k))
+            local cnt = bagCounts[k] or 0
+            if r == divineR then
+                seen[k] = true
+                table.insert(catalog.DIVINE, { key = k, name = nm, count = cnt, tag = "DIVINE", col = Color3.fromRGB(255, 130, 220) })
+            elseif r == secretR then
+                seen[k] = true
+                table.insert(catalog.SECRET, { key = k, name = nm, count = cnt, tag = "SECRET", col = Color3.fromRGB(210, 180, 255) })
+            elseif cnt > 0 then
+                seen[k] = true
+                table.insert(catalog.OTHER, { key = k, name = nm, count = cnt, tag = isGear and string.upper(select(1, getGearRarityInfo(r))) or string.upper(getPetRarityName(r)), col = isGear and select(2, getGearRarityInfo(r)) or getPetRarityColor(r) })
+            end
+        end
+    end
+    for k, m in pairs(bagMeta) do
+        if not seen[k] then
+            local bucket = (m.rarity == divineR) and "DIVINE" or ((m.rarity == secretR) and "SECRET" or "OTHER")
+            table.insert(catalog[bucket], { key = k, name = m.name, count = bagCounts[k] or 0, tag = bucket, col = m.color })
+        end
+    end
+
+    local function sortCat(list)
+        table.sort(list, function(a, b)
+            if (a.count > 0) ~= (b.count > 0) then return a.count > 0 end
+            if a.count ~= b.count then return a.count > b.count end
+            return a.name < b.name
+        end)
+    end
+    sortCat(catalog.DIVINE)
+    sortCat(catalog.SECRET)
+    sortCat(catalog.OTHER)
+
+    local order = 1
+    -- Row 0: ALL items option
+    local isAllSel = (BulkConfig.itemKey == nil)
+    makeButton({
+        LayoutOrder = order,
+        Size = UDim2.new(1, -4, 0, 28),
+        BackgroundColor3 = isAllSel and Color3.fromRGB(40, 34, 78) or THEME.card,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextSize = 11,
+        TextColor3 = THEME.green,
+        Text = string.format("  TẤT CẢ %s  (Khả dụng: %d)", string.upper(mode), totalMatching),
+        ZIndex = 94,
+        _radius = 6,
+        _stroke = isAllSel and THEME.accent or THEME.stroke,
+    }, BulkDropScroll, function()
+        BulkConfig.itemKey = nil
+        BulkConfig.itemName = ""
+        BulkConfig.rarityExact = 0
+        State.bulkDropOpen = false
+        BulkItemDrop.Visible = false
+        refreshAllUI()
+    end)
+    order += 1
+
+    local sections = {
+        { id = "DIVINE", title = isGear and "DIVINE GEAR" or "DIVINE PET", col = Color3.fromRGB(255, 130, 220) },
+        { id = "SECRET", title = isGear and "SECRET GEAR" or "SECRET PET", col = Color3.fromRGB(210, 180, 255) },
+        { id = "OTHER",  title = isGear and "GEAR KHÁC TRONG TÚI" or "PET KHÁC TRONG TÚI", col = THEME.accent2 },
+    }
+    for _, sec in ipairs(sections) do
+        if (BulkConfig.dropFilter == "ALL" or BulkConfig.dropFilter == sec.id) and #catalog[sec.id] > 0 then
+            mk("TextLabel", {
+                LayoutOrder = order,
+                Size = UDim2.new(1, -4, 0, 18),
+                BackgroundTransparency = 1,
+                Font = Enum.Font.GothamBlack,
+                TextSize = 10,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                TextColor3 = sec.col,
+                Text = "  -- " .. sec.title .. " --",
+                ZIndex = 94,
+            }, BulkDropScroll)
+            order += 1
+
+            for _, it in ipairs(catalog[sec.id]) do
+                local sel = (BulkConfig.itemKey == it.key)
+                local rowBtn = makeButton({
+                    LayoutOrder = order,
+                    Size = UDim2.new(1, -4, 0, 26),
+                    BackgroundColor3 = sel and Color3.fromRGB(42, 36, 82) or (it.count > 0 and THEME.card or Color3.fromRGB(16, 19, 30)),
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextSize = 11,
+                    TextColor3 = it.count > 0 and it.col or THEME.dimText,
+                    Text = string.format("  [%s]  %s   (x%d)", it.tag, it.name, it.count),
+                    ZIndex = 94,
+                    _radius = 6,
+                    _stroke = sel and THEME.accent or nil,
+                }, BulkDropScroll, function()
+                    BulkConfig.itemKey = it.key
+                    BulkConfig.itemName = it.name
+                    BulkConfig.rarityExact = 0
+                    State.bulkDropOpen = false
+                    BulkItemDrop.Visible = false
+                    refreshAllUI()
+                end)
+                rowBtn.TextTruncate = Enum.TextTruncate.AtEnd
+                order += 1
+            end
+        end
+    end
+end
+
+for fid, info in pairs(BulkDropFilterBtns) do
+    info.btn.Activated:Connect(function()
+        BulkConfig.dropFilter = fid
+        rebuildBulkItemDropdown()
+    end)
+end
+
+BulkItemBtn.Activated:Connect(function()
+    State.bulkDropOpen = not State.bulkDropOpen
+    if State.bulkDropOpen then
+        State.dropdownOpen = false
+        PartnerDrop.Visible = false
+        rebuildBulkItemDropdown()
+    end
+    BulkItemDrop.Visible = State.bulkDropOpen
+end)
+
+-- Row 3: Exact 3 Tier Segmented Buttons: TIER B/C/D | TIER B/C/D/A | TIER S/X (y = 114, h = 28)
+local BulkTierBtns = {}
+local BULK_TIER_DEFS = {
+    { id = "BCD",  lbl = "TIER B/C/D",   col = THEME.green,  bg = Color3.fromRGB(22, 62, 50) },
+    { id = "BCDA", lbl = "TIER B/C/D/A", col = THEME.gold,   bg = Color3.fromRGB(68, 52, 22) },
+    { id = "SX",   lbl = "TIER S/X",     col = THEME.red,    bg = Color3.fromRGB(72, 24, 42) },
+}
+for i, td in ipairs(BULK_TIER_DEFS) do
+    local xScale = (i - 1) / 3
+    local btn, setBg = makeButton({
+        Position = UDim2.new(xScale, (i == 1) and 14 or 4, 0, 114),
+        Size = UDim2.new(1 / 3, (i == 1 or i == 3) and -16 or -8, 0, 28),
+        BackgroundColor3 = (BulkConfig.tierFilter == td.id) and td.bg or THEME.input,
+        TextColor3 = (BulkConfig.tierFilter == td.id) and td.col or THEME.subText,
+        TextSize = 10,
+        Font = Enum.Font.GothamBlack,
+        Text = td.lbl,
+        _radius = 7,
+        _stroke = (BulkConfig.tierFilter == td.id) and td.col or THEME.stroke,
+    }, BulkLeft, function()
+        BulkConfig.tierFilter = td.id
+        if State.bulkDropOpen then rebuildBulkItemDropdown() end
+        refreshAllUI()
+    end)
+    BulkTierBtns[td.id] = { btn = btn, setBg = setBg, def = td }
+end
+
+-- Row 4: Quantity input + quick presets (y = 150..200)
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(14, 150),
+    Size = UDim2.new(1, -28, 0, 16),
+    Font = Enum.Font.GothamBold,
+    TextSize = 10,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.subText,
+    Text = "SỐ LƯỢNG YÊU CẦU (AUTO TRADE HOẶC ADD IN TRADE)",
+}, BulkLeft)
+
+local BulkQtyBox = mk("TextBox", {
+    Position = UDim2.fromOffset(14, 168),
+    Size = UDim2.fromOffset(106, 32),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamBlack,
+    TextSize = 14,
+    TextColor3 = THEME.green,
+    Text = tostring(BulkConfig.targetQty),
+    ClearTextOnFocus = false,
+}, BulkLeft)
+addCorner(BulkQtyBox, 8)
+addStroke(BulkQtyBox, THEME.strokeLight, 1, 0.2)
+
+local PRESETS = {
+    { lbl = "8",   val = 8 },
+    { lbl = "16",  val = 16 },
+    { lbl = "24",  val = 24 },
+    { lbl = "40",  val = 40 },
+    { lbl = "MAX", val = -1 },
+}
+for i, pr in ipairs(PRESETS) do
+    makeButton({
+        Position = UDim2.fromOffset(128 + (i - 1) * 48, 168),
+        Size = UDim2.fromOffset(44, 32),
+        BackgroundColor3 = THEME.surface,
+        TextSize = 11,
+        TextColor3 = (pr.val == -1) and THEME.gold or THEME.text,
+        Text = pr.lbl,
+        _stroke = THEME.stroke,
+    }, BulkLeft, function()
+        local pool = getBulkEligiblePool(BulkConfig.mode)
+        local v = (pr.val == -1) and math.max(1, #pool) or pr.val
+        BulkConfig.targetQty = v
+        BulkQtyBox.Text = tostring(v)
+        refreshAllUI()
+    end)
+end
+
+-- Row 5: Contextual skip toggles (y = 208, h = 26)
+local BulkSkip1Holder, setBulkSkip1 = makeTogglePill(BulkLeft, "Bỏ qua Shiny", BulkConfig.skipShiny, UDim2.fromOffset(14, 208), UDim2.new(0.5, -18, 0, 26), function(v)
+    if BulkConfig.mode == "Pet" then
+        BulkConfig.skipShiny = v
+    else
+        BulkConfig.skipUpgraded = v
+    end
+    refreshAllUI()
+end)
+
+local BulkSkip2Holder, setBulkSkip2 = makeTogglePill(BulkLeft, "Bỏ qua có Sao (>0)", BulkConfig.skipStarred, UDim2.new(0.5, 4, 0, 208), UDim2.new(0.5, -18, 0, 26), function(v)
+    BulkConfig.skipStarred = v
+    refreshAllUI()
+end)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(14, 244),
+    Size = UDim2.new(1, -28, 0, 24),
+    Font = Enum.Font.GothamMedium,
+    TextSize = 10,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.dimText,
+    Text = "Luôn chặn đồ khóa & đang mang. Bật Auto Accept ở thanh trên nếu muốn tự bấm Ready.",
+}, BulkLeft)
+
+-- Right summary + launch card
+local BulkRight = mk("Frame", {
+    Position = UDim2.new(0.54, 4, 0, 10),
+    Size = UDim2.new(0.46, -16, 1, -20),
+    BackgroundColor3 = THEME.card,
+    BorderSizePixel = 0,
+}, BulkPage)
+addCorner(BulkRight, 10)
+addStroke(BulkRight, THEME.stroke, 1, 0.2)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(14, 10),
+    Size = UDim2.new(1, -28, 0, 18),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.accent2,
+    Text = "KIỂM TRA & THỰC HIỆN",
+}, BulkRight)
+
+local BulkStatsLbl = mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(14, 34),
+    Size = UDim2.new(1, -28, 1, -138),
+    Font = Enum.Font.GothamMedium,
+    TextSize = 11,
+    TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    TextColor3 = THEME.text,
+    LineHeight = 1.32,
+    Text = "...",
+}, BulkRight)
+
+local BulkAddInTradeBtn = makeButton({
+    Position = UDim2.new(0, 14, 1, -94),
+    Size = UDim2.new(1, -28, 0, 36),
+    BackgroundColor3 = Color3.fromRGB(28, 92, 138),
+    TextColor3 = THEME.white,
+    TextSize = 12,
+    Font = Enum.Font.GothamBlack,
+    Text = "ADD IN TRADE (BỎ VÀO PHIÊN ĐANG MỞ)",
+    _radius = 8,
+    _stroke = THEME.accent2,
+}, BulkRight, function()
+    addInCurrentTrade("Bulk")
+end)
+
+local BulkStartBtn, setBulkStartBg = makeButton({
+    Position = UDim2.new(0, 14, 1, -50),
+    Size = UDim2.new(1, -28, 0, 38),
+    BackgroundColor3 = THEME.green,
+    TextColor3 = Color3.fromRGB(10, 24, 18),
+    TextSize = 12,
+    Font = Enum.Font.GothamBlack,
+    Text = "BẮT ĐẦU AUTO TRADE",
+    _radius = 8,
+}, BulkRight, function()
+    if State.running then
+        stopByUser()
+    else
+        startBulkAutoTrade()
+    end
+end)
+
+local function updateBulkModeButtons()
+    local isPet = (BulkConfig.mode == "Pet")
+    setBulkPetBg(isPet and THEME.accent or THEME.input)
+    BulkModePetBtn.TextColor3 = isPet and THEME.white or THEME.subText
+    setBulkGearBg((not isPet) and THEME.accent or THEME.input)
+    BulkModeGearBtn.TextColor3 = (not isPet) and THEME.white or THEME.subText
+
+    local lbl1 = BulkSkip1Holder:FindFirstChildOfClass("TextLabel")
+    if lbl1 then
+        lbl1.Text = isPet and "Bỏ qua Shiny" or "Bỏ qua đã nâng (+Lv)"
+    end
+    setBulkSkip1(isPet and BulkConfig.skipShiny or BulkConfig.skipUpgraded)
+    BulkSkip2Holder.Visible = isPet
+end
+
+BulkModePetBtn.Activated:Connect(function()
+    BulkConfig.mode = "Pet"
+    BulkConfig.itemKey = nil
+    BulkConfig.itemName = ""
+    BulkConfig.rarityExact = 0
+    State.bulkDropOpen = false
+    BulkItemDrop.Visible = false
+    updateBulkModeButtons()
+    refreshAllUI()
+end)
+
+BulkModeGearBtn.Activated:Connect(function()
+    BulkConfig.mode = "Gear"
+    BulkConfig.itemKey = nil
+    BulkConfig.itemName = ""
+    BulkConfig.rarityExact = 0
+    State.bulkDropOpen = false
+    BulkItemDrop.Visible = false
+    updateBulkModeButtons()
+    refreshAllUI()
+end)
+
+BulkQtyBox.FocusLost:Connect(function()
+    local n = math.floor(tonumber(BulkQtyBox.Text) or BulkConfig.targetQty or 8)
+    n = math.max(1, n)
+    BulkConfig.targetQty = n
+    BulkQtyBox.Text = tostring(n)
+    refreshAllUI()
+end)
+
+local function refreshBulkPage()
+    updateBulkModeButtons()
+    local mode = BulkConfig.mode
+    local pool = getBulkEligiblePool(mode)
+    local st = (mode == "Gear") and State.inv.Gear.stats or State.inv.Pet.stats
+    local req = math.max(1, math.floor(tonumber(BulkConfig.targetQty) or 1))
+    local rounds = math.ceil(req / MAX_SLOTS_PER_TRADE)
+
+    for tid, info in pairs(BulkTierBtns) do
+        local on = (tid == BulkConfig.tierFilter)
+        info.setBg(on and info.def.bg or THEME.input)
+        info.btn.TextColor3 = on and info.def.col or THEME.subText
+        local stObj = info.btn:FindFirstChildOfClass("UIStroke")
+        if stObj then stObj.Color = on and info.def.col or THEME.stroke end
+    end
+
+    if BulkConfig.itemKey and BulkConfig.itemName ~= "" then
+        BulkItemBtn.Text = string.format("  %s: %s (x%d)  v", string.upper(mode), BulkConfig.itemName, #pool)
+        BulkItemBtn.TextColor3 = THEME.green
+    else
+        BulkItemBtn.Text = string.format("  VẬT PHẨM: TẤT CẢ %s (SEC / DIVINE)  v", string.upper(mode))
+        BulkItemBtn.TextColor3 = THEME.gold
+    end
+
+    local tierLabel = (BulkConfig.tierFilter == "BCD") and "TIER B/C/D (giữ A/S/X)"
+        or ((BulkConfig.tierFilter == "BCDA") and "TIER B/C/D/A (giữ S/X)" or "TIER S/X")
+    local warnLine = (#pool < req) and string.format("\n[!] Khả dụng (%d) < Yêu cầu (%d)", #pool, req) or ""
+    local skipLine = (mode == "Gear")
+        and string.format("Khóa: %d | Mang: %d | Reforge: %d", st.locked or 0, st.equipped or 0, st.reforge or 0)
+        or string.format("Khóa: %d | Đang mang: %d", st.locked or 0, st.equipped or 0)
+
+    BulkStatsLbl.Text = string.format(
+        "• Đối phương: %s\n• Vật phẩm: %s (%s)\n• Bộ lọc: %s\n• Khả dụng: %d  |  SL yêu cầu: %d (~%d lượt)\n• Auto Accept: %s\n• Đã chặn: %s%s",
+        State.partnerName and ("@" .. State.partnerName) or "CHƯA CHỌN",
+        BulkConfig.itemName ~= "" and BulkConfig.itemName or ("Tất cả " .. mode),
+        string.upper(mode),
+        tierLabel,
+        #pool,
+        req,
+        rounds,
+        Settings.autoAcceptTrade and "BẬT (tự Ready)" or "TẮT (bấm tay)",
+        skipLine,
+        warnLine
+    )
+
+    BulkAddInTradeBtn.Text = string.format("ADD IN TRADE (%d %s)", math.min(req, MAX_SLOTS_PER_TRADE), string.upper(mode))
+
+    if State.running then
+        setBulkStartBg(THEME.red)
+        BulkStartBtn.TextColor3 = THEME.white
+        BulkStartBtn.Text = "DỪNG AUTO TRADE NGAY"
+    else
+        setBulkStartBg(THEME.green)
+        BulkStartBtn.TextColor3 = Color3.fromRGB(10, 24, 18)
+        BulkStartBtn.Text = string.format("BẮT ĐẦU AUTO TRADE %d %s", req, string.upper(mode))
+    end
+end
+
+--====================================================================
+--  PAGES 2..5: HERO | PET | GEAR | EGG  (SHARED CLEAN ITEM LIST BUILDER)
+--====================================================================
+local TabControllers = {}
+
+local function buildInventoryTab(tabName, isStackTab)
+    local page = TabPages[tabName]
+
+    -- Top toolbar (search, stats, select all, trade tab button)
+    local topBar = mk("Frame", {
+        Position = UDim2.fromOffset(10, 8),
+        Size = UDim2.new(1, -20, 0, 34),
+        BackgroundTransparency = 1,
+    }, page)
+
+    local searchBox = mk("TextBox", {
+        Position = UDim2.fromOffset(0, 3),
+        Size = UDim2.fromOffset(154, 28),
+        BackgroundColor3 = THEME.input,
+        BorderSizePixel = 0,
+        Font = Enum.Font.Gotham,
+        TextSize = 11,
+        TextColor3 = THEME.text,
+        PlaceholderColor3 = THEME.dimText,
+        PlaceholderText = "Tìm " .. tabName .. "...",
+        Text = "",
+        ClearTextOnFocus = false,
+    }, topBar)
+    addCorner(searchBox, 7)
+    addStroke(searchBox, THEME.stroke, 1, 0.2)
+    mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, searchBox)
+
+    local statsLbl = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(160, 0),
+        Size = UDim2.new(1, -492, 0, 34),
+        Font = Enum.Font.GothamMedium,
+        TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextColor3 = THEME.subText,
+        Text = "",
+    }, topBar)
+
+    local btnSelAll = makeButton({
+        Position = UDim2.new(1, -326, 0, 3),
+        Size = UDim2.fromOffset(72, 28),
+        BackgroundColor3 = THEME.card,
+        TextSize = 10,
+        Text = "CHỌN HẾT",
+        _stroke = THEME.stroke,
+    }, topBar)
+
+    local btnClear = makeButton({
+        Position = UDim2.new(1, -250, 0, 3),
+        Size = UDim2.fromOffset(62, 28),
+        BackgroundColor3 = THEME.card,
+        TextSize = 10,
+        TextColor3 = THEME.subText,
+        Text = "BỎ CHỌN",
+        _stroke = THEME.stroke,
+    }, topBar)
+
+    local btnAddInTrade = makeButton({
+        Position = UDim2.new(1, -182, 0, 3),
+        Size = UDim2.fromOffset(104, 28),
+        BackgroundColor3 = Color3.fromRGB(28, 92, 138),
+        TextColor3 = THEME.white,
+        TextSize = 10,
+        Font = Enum.Font.GothamBlack,
+        Text = "ADD IN TRADE",
+        _stroke = THEME.accent2,
+    }, topBar, function()
+        addInCurrentTrade(tabName)
+    end)
+
+    local btnTradeTab = makeButton({
+        Position = UDim2.new(1, -74, 0, 3),
+        Size = UDim2.fromOffset(74, 28),
+        BackgroundColor3 = THEME.green,
+        TextColor3 = Color3.fromRGB(10, 24, 18),
+        TextSize = 11,
+        Font = Enum.Font.GothamBlack,
+        Text = "TRADE",
+    }, topBar, function()
+        startSelectedQueueTrade(tabName)
+    end)
+
+    -- Rule banner + Tier view filter pills (TẤT CẢ | B/C/D | B/C/D/A | S/X)
+    local hasTierPills = (tabName == "Pet" or tabName == "Gear" or tabName == "Hero")
+    local ruleStrip = mk("Frame", {
+        Position = UDim2.fromOffset(10, 44),
+        Size = UDim2.new(1, -20, 0, 26),
+        BackgroundColor3 = THEME.input,
+        BorderSizePixel = 0,
+    }, page)
+    addCorner(ruleStrip, 6)
+    local ruleLbl = mk("TextLabel", {
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, hasTierPills and -254 or -20, 1, 0),
+        Font = Enum.Font.GothamSemibold,
+        TextSize = 10,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextColor3 = isStackTab and THEME.accent2 or THEME.gold,
+        Text = isStackTab
+            and (tabName == "Hero"
+                and "HERO (CUSTOM SL): Divine xếp riêng, Secret/Skin gom theo tên."
+                or  "EGG (CUSTOM SỐ LƯỢNG): Chọn 1 -> MAX. Đồ Bound tự chặn.")
+            or string.format("%s (8/LƯỢT): Tier X/S/A xếp riêng, B/C/D gom chung.", string.upper(tabName)),
+    }, ruleStrip)
+
+    local tierPillBtns = {}
+    if hasTierPills then
+        local defs = (tabName == "Hero") and {
+            { id = "ALL",    lbl = "TẤT CẢ",  w = 64 },
+            { id = "COMMON", lbl = "SECRET",  w = 78 },
+            { id = "HIGH",   lbl = "DIVINE",  w = 78 },
+        } or {
+            { id = "ALL",  lbl = "TẤT CẢ",  w = 54 },
+            { id = "BCD",  lbl = "B/C/D",   w = 54 },
+            { id = "BCDA", lbl = "B/C/D/A", w = 68 },
+            { id = "SX",   lbl = "S/X",     w = 48 },
+        }
+        local xPos = (tabName == "Hero") and -232 or -240
+        for _, td in ipairs(defs) do
+            local pBtn, setPBg = makeButton({
+                Position = UDim2.new(1, xPos, 0, 3),
+                Size = UDim2.fromOffset(td.w, 20),
+                BackgroundColor3 = (State.tierViewByTab[tabName] == td.id) and THEME.accent or THEME.card,
+                TextColor3 = (State.tierViewByTab[tabName] == td.id) and THEME.white or THEME.subText,
+                TextSize = 10,
+                Text = td.lbl,
+                _radius = 5,
+            }, ruleStrip, function()
+                State.tierViewByTab[tabName] = td.id
+                refreshAllUI()
+            end)
+            tierPillBtns[td.id] = { btn = pBtn, setBg = setPBg }
+            xPos = xPos + td.w + 4
+        end
+    end
+
+    -- Scroll list
+    local scroll = mk("ScrollingFrame", {
+        Position = UDim2.fromOffset(10, 76),
+        Size = UDim2.new(1, -20, 1, -84),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 5,
+        ScrollBarImageColor3 = THEME.accent,
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        CanvasSize = UDim2.fromOffset(0, 0),
+    }, page)
+    mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
+    mk("UIPadding", { PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, scroll)
+
+    local function addSectionHeader(order, titleText, accentCol)
+        local hdr = mk("Frame", {
+            LayoutOrder = order,
+            Size = UDim2.new(1, 0, 0, 22),
+            BackgroundColor3 = Color3.fromRGB(16, 20, 34),
+            BorderSizePixel = 0,
+        }, scroll)
+        addCorner(hdr, 6)
+        mk("Frame", {
+            Position = UDim2.fromOffset(0, 4),
+            Size = UDim2.new(0, 3, 1, -8),
+            BackgroundColor3 = accentCol,
+            BorderSizePixel = 0,
+        }, hdr)
+        mk("TextLabel", {
+            BackgroundTransparency = 1,
+            Position = UDim2.fromOffset(10, 0),
+            Size = UDim2.new(1, -16, 1, 0),
+            Font = Enum.Font.GothamBlack,
+            TextSize = 10,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = accentCol,
+            Text = titleText,
+        }, hdr)
+    end
+
+    local function rebuildList()
+        for _, c in ipairs(scroll:GetChildren()) do
+            if c:IsA("GuiObject") then c:Destroy() end
+        end
+
+        local tierView = State.tierViewByTab[tabName] or "ALL"
+        for tid, info in pairs(tierPillBtns) do
+            local on = (tid == tierView)
+            info.setBg(on and THEME.accent or THEME.card)
+            info.btn.TextColor3 = on and THEME.white or THEME.subText
+        end
+
+        local dataPack = State.inv[tabName]
+        local st = dataPack.stats
+        local q = string.lower(State.searchByTab[tabName] or "")
+
+        local selUnits = 0
+        for _, it in ipairs(dataPack.eligible) do
+            if State.selected[tabName][it.id] then
+                if it.stackable then
+                    selUnits += math.max(1, State.customQty[it.id] or 1)
+                else
+                    selUnits += (it.count or 1)
+                end
+            end
+        end
+
+        if tabName == "Pet" then
+            statsLbl.Text = string.format("Khả dụng: %d (%d X/S/A) | Chọn: %d | Bỏ: %d khóa, %d mang", st.eligible, st.highTier or 0, selUnits, st.locked, st.equipped)
+        elseif tabName == "Gear" then
+            statsLbl.Text = string.format("Khả dụng: %d (%d X/S/A) | Chọn: %d | Bỏ: %d khóa, %d mang", st.eligible, st.highTier or 0, selUnits, st.locked, st.equipped)
+        elseif tabName == "Hero" then
+            statsLbl.Text = string.format("Loại Hero: %d | Chọn: %d | Team: %d đang mang", st.eligible, selUnits, st.equipped)
+        else
+            statsLbl.Text = string.format("Khả dụng: %d | Chọn: %d | Bound: %d", st.eligible, selUnits, st.bound)
+        end
+
+        local rowsBuilt = 0
+        local showedCommonHeader = false
+        local showedHighHeader = false
+
+        -- Render eligible items (grouped B/C/D first, then individual X/S/A)
+        local function itemMatchesView(item)
+            if tierView == "ALL" then return true end
+            if tabName == "Hero" then
+                return item.tierBucket == tierView
+            end
+            if item.isGroup then
+                return (tierView == "BCD" or tierView == "BCDA")
+            end
+            return matchesTierFilter(item.gradeId, tierView)
+        end
+
+        for i, item in ipairs(dataPack.eligible) do
+            local passTier = itemMatchesView(item)
+            local passSearch = (q == "") or string.lower(item.name):find(q, 1, true) or string.lower(item.subText):find(q, 1, true)
+            if passTier and passSearch then
+                if hasTierPills then
+                    if item.tierBucket == "COMMON" and not showedCommonHeader then
+                        showedCommonHeader = true
+                        addSectionHeader(i * 2 - 1, tabName == "Hero" and "NHÓM CHUNG (SECRET / SKIN)" or "NHÓM CHUNG (TIER B / C / D - GOM THEO TÊN)", THEME.green)
+                    elseif item.tierBucket == "HIGH" and not showedHighHeader then
+                        showedHighHeader = true
+                        addSectionHeader(i * 2 - 1, tabName == "Hero" and "XẾP RIÊNG (DIVINE HERO)" or "XẾP RIÊNG TỪNG MÓN (TIER X / S / A)", THEME.gold)
+                    end
+                end
+
+                rowsBuilt += 1
+                local isSel = (State.selected[tabName][item.id] == true)
+                local row = mk("Frame", {
+                    LayoutOrder = i * 2,
+                    Size = UDim2.new(1, 0, 0, 48),
+                    BackgroundColor3 = isSel and Color3.fromRGB(32, 34, 66) or THEME.card,
+                    BorderSizePixel = 0,
+                }, scroll)
+                addCorner(row, 9)
+                addStroke(row, isSel and THEME.accent or (item.tierBucket == "HIGH" and item.tierColor or THEME.stroke), isSel and 1.4 or 1, isSel and 0.05 or (item.tierBucket == "HIGH" and 0.45 or 0.3))
+
+                -- Color strip
+                local strip = mk("Frame", {
+                    Position = UDim2.fromOffset(0, 6),
+                    Size = UDim2.new(0, 4, 1, -12),
+                    BackgroundColor3 = item.tierColor or item.color or THEME.accent2,
+                    BorderSizePixel = 0,
+                }, row)
+                addCorner(strip, 2)
+
+                -- Checkbox button
+                makeButton({
+                    Position = UDim2.fromOffset(12, 12),
+                    Size = UDim2.fromOffset(24, 24),
+                    BackgroundColor3 = isSel and THEME.accent or THEME.input,
+                    TextSize = 10,
+                    TextColor3 = THEME.white,
+                    Text = isSel and "ON" or "",
+                    _radius = 6,
+                    _stroke = isSel and THEME.accent2 or THEME.strokeLight,
+                }, row, function()
+                    if State.selected[tabName][item.id] then
+                        State.selected[tabName][item.id] = nil
+                    else
+                        State.selected[tabName][item.id] = true
+                    end
+                    refreshAllUI()
+                end)
+
+                -- Colored Tier Pill badge
+                local badgeW = 56
+                local badgeBg = mk("Frame", {
+                    Position = UDim2.fromOffset(42, 13),
+                    Size = UDim2.fromOffset(badgeW, 22),
+                    BackgroundColor3 = THEME.input,
+                    BorderSizePixel = 0,
+                }, row)
+                addCorner(badgeBg, 6)
+                addStroke(badgeBg, item.tierColor or THEME.stroke, 1, 0.25)
+                mk("TextLabel", {
+                    BackgroundTransparency = 1,
+                    Size = UDim2.fromScale(1, 1),
+                    Font = Enum.Font.GothamBlack,
+                    TextSize = 10,
+                    TextColor3 = item.tierColor or THEME.text,
+                    Text = tostring(item.tierBadge or "ITEM"),
+                }, badgeBg)
+
+                local textX = 42 + badgeW + 8
+                local rightReserve = isStackTab and 206 or (item.isGroup and 136 or 84)
+                mk("TextLabel", {
+                    BackgroundTransparency = 1,
+                    Position = UDim2.fromOffset(textX, 6),
+                    Size = UDim2.new(1, -(textX + rightReserve), 0, 18),
+                    Font = Enum.Font.GothamBold,
+                    TextSize = 12,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextTruncate = Enum.TextTruncate.AtEnd,
+                    TextColor3 = item.color or THEME.text,
+                    Text = item.name,
+                }, row)
+
+                mk("TextLabel", {
+                    BackgroundTransparency = 1,
+                    Position = UDim2.fromOffset(textX, 25),
+                    Size = UDim2.new(1, -(textX + rightReserve), 0, 16),
+                    Font = Enum.Font.GothamMedium,
+                    TextSize = 10,
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                    TextTruncate = Enum.TextTruncate.AtEnd,
+                    TextColor3 = THEME.subText,
+                    Text = item.subText,
+                }, row)
+
+                if isStackTab then
+                    -- Custom quantity controls ONLY for Hero & Egg!
+                    local curQ = math.clamp(math.floor(State.customQty[item.id] or 1), 1, item.have)
+                    State.customQty[item.id] = curQ
+
+                    makeButton({
+                        Position = UDim2.new(1, -196, 0, 10),
+                        Size = UDim2.fromOffset(28, 28),
+                        BackgroundColor3 = THEME.surface,
+                        TextSize = 15,
+                        Text = "-",
+                        _radius = 6,
+                        _stroke = THEME.stroke,
+                    }, row, function()
+                        State.customQty[item.id] = math.max(1, (State.customQty[item.id] or 1) - 1)
+                        State.selected[tabName][item.id] = true
+                        refreshAllUI()
+                    end)
+
+                    local qBox = mk("TextBox", {
+                        Position = UDim2.new(1, -164, 0, 10),
+                        Size = UDim2.fromOffset(62, 28),
+                        BackgroundColor3 = THEME.input,
+                        BorderSizePixel = 0,
+                        Font = Enum.Font.GothamBold,
+                        TextSize = 12,
+                        TextColor3 = THEME.green,
+                        Text = tostring(curQ),
+                        ClearTextOnFocus = false,
+                    }, row)
+                    addCorner(qBox, 6)
+                    addStroke(qBox, THEME.strokeLight, 1, 0.25)
+                    qBox.FocusLost:Connect(function()
+                        local v = math.clamp(math.floor(tonumber(qBox.Text) or 1), 1, item.have)
+                        State.customQty[item.id] = v
+                        qBox.Text = tostring(v)
+                        State.selected[tabName][item.id] = true
+                        refreshAllUI()
+                    end)
+
+                    makeButton({
+                        Position = UDim2.new(1, -98, 0, 10),
+                        Size = UDim2.fromOffset(28, 28),
+                        BackgroundColor3 = THEME.surface,
+                        TextSize = 14,
+                        Text = "+",
+                        _radius = 6,
+                        _stroke = THEME.stroke,
+                    }, row, function()
+                        State.customQty[item.id] = math.min(item.have, (State.customQty[item.id] or 1) + 1)
+                        State.selected[tabName][item.id] = true
+                        refreshAllUI()
+                    end)
+
+                    makeButton({
+                        Position = UDim2.new(1, -64, 0, 10),
+                        Size = UDim2.fromOffset(54, 28),
+                        BackgroundColor3 = THEME.surface,
+                        TextColor3 = THEME.gold,
+                        TextSize = 11,
+                        Text = "MAX",
+                        _radius = 6,
+                        _stroke = THEME.stroke,
+                    }, row, function()
+                        State.customQty[item.id] = item.have
+                        State.selected[tabName][item.id] = true
+                        refreshAllUI()
+                    end)
+                elseif item.isGroup then
+                    -- Grouped B/C/D row: Count pill + Quick BULK jump button (8/round!)
+                    local cntPill = mk("Frame", {
+                        Position = UDim2.new(1, -128, 0, 12),
+                        Size = UDim2.fromOffset(56, 24),
+                        BackgroundColor3 = isSel and Color3.fromRGB(48, 36, 98) or THEME.surface,
+                        BorderSizePixel = 0,
+                    }, row)
+                    addCorner(cntPill, 6)
+                    mk("TextLabel", {
+                        BackgroundTransparency = 1,
+                        Size = UDim2.fromScale(1, 1),
+                        Font = Enum.Font.GothamBlack,
+                        TextSize = 11,
+                        TextColor3 = isSel and THEME.green or THEME.gold,
+                        Text = "x" .. tostring(item.count),
+                    }, cntPill)
+
+                    makeButton({
+                        Position = UDim2.new(1, -66, 0, 12),
+                        Size = UDim2.fromOffset(56, 24),
+                        BackgroundColor3 = THEME.accent,
+                        TextColor3 = THEME.white,
+                        TextSize = 10,
+                        Font = Enum.Font.GothamBlack,
+                        Text = "BULK",
+                        _radius = 6,
+                    }, row, function()
+                        BulkConfig.mode = tabName
+                        BulkConfig.tierFilter = "BCD"
+                        BulkConfig.rarityExact = 0
+                        BulkConfig.itemKey = (tabName == "Gear") and item.gearType or item.petKey
+                        BulkConfig.itemName = item.cleanName or item.name
+                        BulkConfig.targetQty = math.min(item.count, math.max(8, BulkConfig.targetQty))
+                        BulkQtyBox.Text = tostring(BulkConfig.targetQty)
+                        switchTab("Bulk")
+                        showToast("Đã nạp " .. tostring(item.name) .. " (TIER B/C/D) sang AUTO BULK!", THEME.accent2)
+                    end)
+                else
+                    -- Individual X / S / A row: 1 slot badge
+                    local pill = mk("Frame", {
+                        Position = UDim2.new(1, -76, 0, 13),
+                        Size = UDim2.fromOffset(66, 22),
+                        BackgroundColor3 = isSel and Color3.fromRGB(48, 36, 98) or THEME.surface,
+                        BorderSizePixel = 0,
+                    }, row)
+                    addCorner(pill, 6)
+                    mk("TextLabel", {
+                        BackgroundTransparency = 1,
+                        Size = UDim2.fromScale(1, 1),
+                        Font = Enum.Font.GothamBold,
+                        TextSize = 10,
+                        TextColor3 = isSel and THEME.green or THEME.dimText,
+                        Text = isSel and "ĐÃ CHỌN" or "1 SLOT",
+                    }, pill)
+                end
+            end
+        end
+
+        -- Optional dimmed preview of locked/equipped items (strictly non-selectable!)
+        if Settings.showBlockedPreview then
+            for i, item in ipairs(dataPack.blocked) do
+                if q == "" or string.lower(item.name):find(q, 1, true) or string.lower(item.subText):find(q, 1, true) then
+                    rowsBuilt += 1
+                    local row = mk("Frame", {
+                        LayoutOrder = 10000 + i,
+                        Size = UDim2.new(1, 0, 0, 44),
+                        BackgroundColor3 = Color3.fromRGB(16, 18, 28),
+                        BorderSizePixel = 0,
+                    }, scroll)
+                    addCorner(row, 8)
+                    addStroke(row, THEME.redDark, 1, 0.35)
+
+                    mk("TextLabel", {
+                        BackgroundTransparency = 1,
+                        Position = UDim2.fromOffset(14, 5),
+                        Size = UDim2.new(1, -124, 0, 16),
+                        Font = Enum.Font.GothamBold,
+                        TextSize = 11,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                        TextColor3 = THEME.dimText,
+                        Text = item.name,
+                    }, row)
+
+                    mk("TextLabel", {
+                        BackgroundTransparency = 1,
+                        Position = UDim2.fromOffset(14, 22),
+                        Size = UDim2.new(1, -124, 0, 15),
+                        Font = Enum.Font.Gotham,
+                        TextSize = 10,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                        TextColor3 = Color3.fromRGB(92, 100, 126),
+                        Text = item.subText,
+                    }, row)
+
+                    local tag = mk("Frame", {
+                        Position = UDim2.new(1, -104, 0, 11),
+                        Size = UDim2.fromOffset(94, 22),
+                        BackgroundColor3 = THEME.redDark,
+                        BorderSizePixel = 0,
+                    }, row)
+                    addCorner(tag, 6)
+                    mk("TextLabel", {
+                        BackgroundTransparency = 1,
+                        Size = UDim2.fromScale(1, 1),
+                        Font = Enum.Font.GothamBlack,
+                        TextSize = 10,
+                        TextColor3 = THEME.red,
+                        Text = tostring(item.blockTag or "BỊ CHẶN"),
+                    }, tag)
+                end
+            end
+        end
+
+        if rowsBuilt == 0 then
+            mk("TextLabel", {
+                Size = UDim2.new(1, 0, 0, 68),
+                BackgroundTransparency = 1,
+                Font = Enum.Font.GothamSemibold,
+                TextSize = 12,
+                TextWrapped = true,
+                TextColor3 = THEME.dimText,
+                Text = string.format(
+                    "Không có %s khả dụng để trade.\n(Mọi đồ đang khóa, đang mang hoặc chưa đủ điều kiện đã được tự động ẩn để bảo vệ tài khoản.)",
+                    tabName
+                ),
+            }, scroll)
+        end
+    end
+
+    searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+        State.searchByTab[tabName] = searchBox.Text or ""
+        rebuildList()
+    end)
+
+    btnSelAll.Activated:Connect(function()
+        local q = string.lower(State.searchByTab[tabName] or "")
+        local tierView = State.tierViewByTab[tabName] or "ALL"
+        for _, item in ipairs(State.inv[tabName].eligible) do
+            local passTier = (tierView == "ALL")
+                or (tabName == "Hero" and item.tierBucket == tierView)
+                or (tabName ~= "Hero" and (item.isGroup and (tierView == "BCD" or tierView == "BCDA") or (not item.isGroup and matchesTierFilter(item.gradeId, tierView))))
+            if passTier and (q == "" or string.lower(item.name):find(q, 1, true) or string.lower(item.subText):find(q, 1, true)) then
+                State.selected[tabName][item.id] = true
+            end
+        end
+        refreshAllUI()
+    end)
+
+    btnClear.Activated:Connect(function()
+        State.selected[tabName] = {}
+        refreshAllUI()
+    end)
+
+    TabControllers[tabName] = rebuildList
+end
+
+buildInventoryTab("Hero", true)
+buildInventoryTab("Pet", false)
+buildInventoryTab("Gear", false)
+buildInventoryTab("Egg", true)
+
+--====================================================================
+--  PAGE 6: NHẬT KÝ XÁC MINH & CÀI ĐẶT
+--====================================================================
+local LogPage = TabPages.Log
+
+local SettingsCol = mk("Frame", {
+    Position = UDim2.fromOffset(10, 10),
+    Size = UDim2.new(0.42, -14, 1, -20),
+    BackgroundColor3 = THEME.card,
+    BorderSizePixel = 0,
+}, LogPage)
+addCorner(SettingsCol, 10)
+addStroke(SettingsCol, THEME.stroke, 1, 0.2)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(12, 8),
+    Size = UDim2.new(1, -24, 0, 20),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.accent2,
+    Text = "CÀI ĐẶT AN TOÀN & HIỂN THỊ",
+}, SettingsCol)
+
+makeTogglePill(SettingsCol, "Hiện đồ khóa/đang mang (mờ)", Settings.showBlockedPreview, UDim2.fromOffset(12, 34), UDim2.new(1, -24, 0, 28), function(v)
+    Settings.showBlockedPreview = v
+    refreshAllUI()
+end)
+
+makeTogglePill(SettingsCol, "Hiện thêm Item Stack ở tab Egg", Settings.showExtraStacksInEgg, UDim2.fromOffset(12, 68), UDim2.new(1, -24, 0, 28), function(v)
+    Settings.showExtraStacksInEgg = v
+    scanInventory()
+    refreshAllUI()
+end)
+
+makeTogglePill(SettingsCol, "Tự đóng popup Trade Complete", Settings.autoDismissDonePopup, UDim2.fromOffset(12, 102), UDim2.new(1, -24, 0, 28), function(v)
+    Settings.autoDismissDonePopup = v
+end)
+
+makeTogglePill(SettingsCol, "Chỉ nhận trade từ đối phương đã chọn", Settings.onlySelectedPartner, UDim2.fromOffset(12, 136), UDim2.new(1, -24, 0, 28), function(v)
+    Settings.onlySelectedPartner = v
+end)
+
+makeTogglePill(SettingsCol, "Anti-AFK (chống kick 20 phút)", Settings.antiAfk, UDim2.fromOffset(12, 170), UDim2.new(1, -24, 0, 28), function(v)
+    Settings.antiAfk = v
+end)
+
+-- Round delay numeric input
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(12, 206),
+    Size = UDim2.fromOffset(165, 24),
+    Font = Enum.Font.GothamSemibold,
+    TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.subText,
+    Text = "Nghỉ giữa mỗi lượt (giây):",
+}, SettingsCol)
+
+local DelayBox = mk("TextBox", {
+    Position = UDim2.new(1, -76, 0, 205),
+    Size = UDim2.fromOffset(64, 24),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = THEME.text,
+    Text = tostring(Settings.roundDelay),
+    ClearTextOnFocus = false,
+}, SettingsCol)
+addCorner(DelayBox, 6)
+addStroke(DelayBox, THEME.stroke, 1, 0.25)
+DelayBox.FocusLost:Connect(function()
+    local v = math.clamp(tonumber(DelayBox.Text) or 1.25, 0.4, 15)
+    Settings.roundDelay = v
+    DelayBox.Text = tostring(v)
+end)
+
+-- Log column (right)
+local LogCol = mk("Frame", {
+    Position = UDim2.new(0.42, 4, 0, 10),
+    Size = UDim2.new(0.58, -14, 1, -20),
+    BackgroundColor3 = THEME.card,
+    BorderSizePixel = 0,
+}, LogPage)
+addCorner(LogCol, 10)
+addStroke(LogCol, THEME.stroke, 1, 0.2)
+
+mk("TextLabel", {
+    BackgroundTransparency = 1,
+    Position = UDim2.fromOffset(12, 8),
+    Size = UDim2.fromOffset(220, 20),
+    Font = Enum.Font.GothamBlack,
+    TextSize = 12,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextColor3 = THEME.green,
+    Text = "NHẬT KÝ XÁC MINH TRADE",
+}, LogCol)
+
+makeButton({
+    Position = UDim2.new(1, -138, 0, 6),
+    Size = UDim2.fromOffset(64, 24),
+    BackgroundColor3 = THEME.surface,
+    TextSize = 10,
+    TextColor3 = THEME.accent2,
+    Text = "COPY LOG",
+    _radius = 6,
+    _stroke = THEME.stroke,
+}, LogCol, function()
+    local lines = {
+        string.format("STATUS: %s | %s", tostring(State.statusBadge), tostring(State.statusHeadline)),
+        string.format("VERIFIED: %d/%d %s (%d rounds)", State.verifiedTraded, State.targetTotal, State.runUnitLabel, State.roundsDone),
+    }
+    for i = #State.logs, 1, -1 do
+        table.insert(lines, State.logs[i].text)
+    end
+    local out = table.concat(lines, "\n")
+    if type(setclipboard) == "function" then
+        pcall(setclipboard, out)
+        showToast("Đã copy báo cáo xác minh vào Clipboard!", THEME.green)
+    else
+        print(out)
+        showToast("Đã in báo cáo xác minh ra Console (F9)!", THEME.accent2)
+    end
+end)
+
+makeButton({
+    Position = UDim2.new(1, -68, 0, 6),
+    Size = UDim2.fromOffset(58, 24),
+    BackgroundColor3 = THEME.surface,
+    TextSize = 10,
+    TextColor3 = THEME.subText,
+    Text = "XÓA",
+    _radius = 6,
+    _stroke = THEME.stroke,
+}, LogCol, function()
+    State.logs = {}
+    refreshLogUI()
+end)
+
+local LogScroll = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(10, 36),
+    Size = UDim2.new(1, -20, 1, -44),
+    BackgroundColor3 = THEME.input,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    ScrollBarImageColor3 = THEME.accent,
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    CanvasSize = UDim2.fromOffset(0, 0),
+}, LogCol)
+addCorner(LogScroll, 8)
+mk("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, LogScroll)
+mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, LogScroll)
+
+refreshLogUI = function()
+    if not LogScroll.Parent then return end
+    for _, c in ipairs(LogScroll:GetChildren()) do
+        if c:IsA("GuiObject") then c:Destroy() end
+    end
+    for i, entry in ipairs(State.logs) do
+        mk("TextLabel", {
+            LayoutOrder = i,
+            BackgroundTransparency = 1,
+            Size = UDim2.new(1, -6, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            Font = Enum.Font.Code,
+            TextSize = 11,
+            TextWrapped = true,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            TextColor3 = entry.color,
+            Text = entry.text,
+        }, LogScroll)
+    end
+end
+
+--====================================================================
+--  MASTER UI REFRESH + KEYBIND + BACKGROUND LOOPS + CLEANUP
+--====================================================================
+refreshAllUI = function()
+    if not State.alive or not ScreenGui.Parent then return end
+
+    -- Footer selected counts (supports stack qty + grouped B/C/D counts + individual X/S/A items)
+    local counts = { Hero = 0, Pet = 0, Gear = 0, Egg = 0 }
+    for _, tName in ipairs({ "Hero", "Pet", "Gear", "Egg" }) do
+        local sel = State.selected[tName] or {}
+        for _, it in ipairs(State.inv[tName].eligible) do
+            if sel[it.id] then
+                if it.stackable then
+                    counts[tName] += math.max(1, State.customQty[it.id] or 1)
+                else
+                    counts[tName] += (it.count or 1)
+                end
+            end
+        end
+    end
+    FooterSummaryLbl.Text = string.format("Đã chọn:  Hero %d  •  Pet %d  •  Gear %d  •  Egg %d", counts.Hero, counts.Pet, counts.Gear, counts.Egg)
+
+    PartnerCountLbl.Text = tostring(#State.serverPlayers) .. " online"
+    if State.partnerName then
+        PartnerSelectBtn.Text = "  @" .. tostring(State.partnerName) .. "  v"
+    else
+        PartnerSelectBtn.Text = "  Chọn người chơi trong server  v"
+    end
+
+    refreshStatusCard()
+
+    if State.activeTab == "Bulk" then
+        refreshBulkPage()
+    elseif TabControllers[State.activeTab] then
+        TabControllers[State.activeTab]()
+    elseif State.activeTab == "Log" then
+        refreshLogUI()
+    end
+end
+
+-- Hotkey RightShift to toggle UI visibility
+addConn(UserInputService.InputBegan, function(inp, gpe)
+    if gpe then return end
+    if inp.KeyCode == Enum.KeyCode.RightShift then
+        if State.minimized then
+            State.minimized = false
+            MiniPill.Visible = false
+            Main.Visible = true
+        else
+            State.visible = not State.visible
+            Main.Visible = State.visible
+        end
+    end
+end)
+
+-- Anti-AFK listener
+addConn(LP.Idled, function()
+    if State.alive and Settings.antiAfk and VirtualUser then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- Periodic passive refresh (keeps inventory & server player count fresh without spamming remotes)
+table.insert(State.threads, task.spawn(function()
+    refreshServerPlayers(true)
+    syncExistingTradeSession()
+    scanInventory()
+    refreshAllUI()
+    pushLog("Cat Hub Auto Trade Pro đã khởi chạy! (Nhấn RightShift để ẩn/hiện GUI)", "ok")
+
+    local lastPlayerPoll = os.clock()
+    while State.alive do
+        task.wait(2.5)
+        if not State.alive then break end
+        if not State.running then
+            local _, invChanged = scanInventory()
+            local playersChanged = false
+            if os.clock() - lastPlayerPoll >= 12 then
+                lastPlayerPoll = os.clock()
+                local prevCnt = #State.serverPlayers
+                refreshServerPlayers(true)
+                playersChanged = (#State.serverPlayers ~= prevCnt)
+            end
+            -- Never rebuild rows while user is typing in a TextBox, and only rebuild when data actually changed
+            if (invChanged or playersChanged) and not UserInputService:GetFocusedTextBox() then
+                refreshAllUI()
+            end
+        end
+    end
+end))
+
+-- Clean teardown
+GENV.CatHub_AutoTrade_Cleanup = function()
+    State.alive = false
+    State.running = false
+    State.runToken += 1
+    for _, c in ipairs(State.connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    State.connections = {}
+    for _, th in ipairs(State.threads) do
+        pcall(task.cancel, th)
+    end
+    State.threads = {}
+    if ScreenGui and ScreenGui.Parent then
+        pcall(function() ScreenGui:Destroy() end)
+    end
+end
