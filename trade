@@ -520,9 +520,11 @@ local State = {
     bulkDropOpen      = false,
     addingInTrade     = false,
 
-    partnerId         = nil,
-    partnerName       = nil,
-    serverPlayers     = {},
+    partnerId          = nil,
+    partnerName        = nil,
+    partnerUsername    = nil,
+    partnerDisplayName = nil,
+    serverPlayers      = {},
 
     searchByTab       = { Hero = "", Pet = "", Gear = "", Egg = "" },
     tierViewByTab     = { Hero = "ALL", Pet = "ALL", Gear = "ALL", Egg = "ALL" },
@@ -1196,14 +1198,63 @@ end
 --====================================================================
 --  6. PLAYERS, SESSION SYNC & TRADE EVENT LISTENER
 --====================================================================
+function Fn.resolvePlayerNames(userId, fallbackName)
+    local fb = tostring(fallbackName or "?")
+    local pl = nil
+    if userId and Svc.Players and type(Svc.Players.GetPlayerByUserId) == "function" then
+        local ok, found = pcall(Svc.Players.GetPlayerByUserId, Svc.Players, userId)
+        if ok and found then pl = found end
+    end
+    if not pl and Svc.Players and type(Svc.Players.GetPlayers) == "function" then
+        for _, candidate in ipairs(Svc.Players:GetPlayers()) do
+            if (userId and candidate.UserId == userId)
+                or (fallbackName and (candidate.Name == fallbackName or candidate.DisplayName == fallbackName)) then
+                pl = candidate
+                break
+            end
+        end
+    end
+    if pl then
+        local uname = (type(pl.Name) == "string" and pl.Name ~= "") and pl.Name or fb
+        local disp = (type(pl.DisplayName) == "string" and pl.DisplayName ~= "") and pl.DisplayName or uname
+        return uname, disp
+    end
+    return fb, fb
+end
+
+function Fn.isSelectedPartnerName(nameStr)
+    if type(nameStr) ~= "string" or nameStr == "" then return false end
+    local low = string.lower(nameStr)
+    if State.partnerName and string.lower(tostring(State.partnerName)) == low then return true end
+    if State.partnerUsername and string.lower(tostring(State.partnerUsername)) == low then return true end
+    if State.partnerDisplayName and string.lower(tostring(State.partnerDisplayName)) == low then return true end
+    return false
+end
+
+function Fn.formatPartnerDisplay(username, displayName)
+    local u = tostring(username or "?")
+    local d = tostring(displayName or "")
+    if d ~= "" and d ~= u then
+        return string.format("%s (@%s)", d, u)
+    end
+    return "@" .. u
+end
+
 function Fn.refreshServerPlayers(silent)
     local res, err = Fn.invokeTrade("players")
     if res and res.ok and type(res.list) == "table" then
+        for _, p in ipairs(res.list) do
+            local uname, disp = Fn.resolvePlayerNames(p.id, p.name)
+            p.username = uname
+            p.displayName = disp
+        end
         State.serverPlayers = res.list
         if State.partnerId then
             for _, p in ipairs(res.list) do
                 if p.id == State.partnerId then
                     State.partnerName = p.name
+                    State.partnerUsername = p.username
+                    State.partnerDisplayName = p.displayName
                     break
                 end
             end
@@ -1213,10 +1264,21 @@ function Fn.refreshServerPlayers(silent)
     local fallback = {}
     for _, pl in ipairs(Svc.Players:GetPlayers()) do
         if pl ~= Svc.LP then
-            table.insert(fallback, { id = pl.UserId, name = pl.Name, level = 0, busy = false, locked = false })
+            local dn = (type(pl.DisplayName) == "string" and pl.DisplayName ~= "") and pl.DisplayName or pl.Name
+            table.insert(fallback, { id = pl.UserId, name = pl.Name, username = pl.Name, displayName = dn, level = 0, busy = false, locked = false })
         end
     end
     State.serverPlayers = fallback
+    if State.partnerId then
+        for _, p in ipairs(fallback) do
+            if p.id == State.partnerId then
+                State.partnerName = p.name
+                State.partnerUsername = p.username
+                State.partnerDisplayName = p.displayName
+                break
+            end
+        end
+    end
     if not silent and err then
         Fn.pushLog("Không lấy được danh sách player từ Trade: " .. tostring(err), "warn")
     end
@@ -1243,16 +1305,23 @@ function Fn.autoBindPartnerByName(partnerName)
     if type(partnerName) ~= "string" or partnerName == "" then return false end
     local low = string.lower(partnerName)
     for _, p in ipairs(State.serverPlayers or {}) do
-        if string.lower(tostring(p.name)) == low then
+        if string.lower(tostring(p.name)) == low
+            or string.lower(tostring(p.username or "")) == low
+            or string.lower(tostring(p.displayName or "")) == low then
+            local uname, disp = Fn.resolvePlayerNames(p.id, p.name)
             State.partnerId = p.id
             State.partnerName = p.name
+            State.partnerUsername = p.username or uname
+            State.partnerDisplayName = p.displayName or disp
             return true
         end
     end
     for _, pl in ipairs(Svc.Players:GetPlayers()) do
-        if pl ~= Svc.LP and string.lower(pl.Name) == low then
+        if pl ~= Svc.LP and (string.lower(pl.Name) == low or string.lower(pl.DisplayName) == low) then
             State.partnerId = pl.UserId
             State.partnerName = pl.Name
+            State.partnerUsername = pl.Name
+            State.partnerDisplayName = (type(pl.DisplayName) == "string" and pl.DisplayName ~= "") and pl.DisplayName or pl.Name
             return true
         end
     end
@@ -1354,8 +1423,8 @@ Fn.addConn(Net.RE_TradeEv.OnClientEvent, function(ev, payload)
 
         if not State.running and not State.addingInTrade and Settings.autoReadyReceiver and not s.youReady then
             local partnerMatch = (not Settings.onlySelectedPartner)
-                or (State.partnerName == nil)
-                or (string.lower(s.partner) == string.lower(State.partnerName))
+                or (State.partnerId == nil)
+                or Fn.isSelectedPartnerName(s.partner)
             if partnerMatch then
                 local themOffer = s.them or {}
                 local themCount = #(themOffer.gear or {}) + #(themOffer.pets or {}) + #(themOffer.chars or {}) + #(themOffer.eggs or {})
@@ -1605,8 +1674,8 @@ function Fn.executeTradeRound(token, ops, allowSwapSupplier)
     State.currentBatchAdded = 0
     State.currentBatchSlots = 0
 
-    local alreadyOpen = State.session.active and State.partnerName and State.session.partner
-        and (string.lower(State.session.partner) == string.lower(State.partnerName))
+    local alreadyOpen = State.session.active and State.partnerId and State.session.partner
+        and Fn.isSelectedPartnerName(State.session.partner)
 
     if not alreadyOpen then
         if State.session.active then Fn.safeCancelIfOpen(false) end
@@ -1658,7 +1727,7 @@ function Fn.executeTradeRound(token, ops, allowSwapSupplier)
         Env.tWait(0.2)
     end
 
-    if State.partnerName and State.session.partner and string.lower(State.session.partner) ~= string.lower(State.partnerName) then
+    if State.partnerId and State.session.partner and not Fn.isSelectedPartnerName(State.session.partner) then
         Fn.stopWithError("WRONG_PARTNER", "SAI ĐỐI PHƯƠNG", string.format("Đang mở trade với %s thay vì %s", tostring(State.session.partner), tostring(State.partnerName)))
         return false, 0, {}
     end
@@ -2456,7 +2525,8 @@ function UI.buildPartnerBar()
     UI.stroke(bar, T.stroke, 1, 0.2)
 
     UI.mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0), Size = UDim2.fromOffset(80, 38), Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left, TextColor3 = T.subText, Text = "ĐỐI PHƯƠNG" }, bar)
-    UI.partnerBtn = UI.button({ Position = UDim2.fromOffset(94, 5), Size = UDim2.fromOffset(230, 28), BackgroundColor3 = T.input, TextXAlignment = Enum.TextXAlignment.Left, TextSize = 12, Text = "  Chọn người chơi trong server  v", _stroke = T.strokeLight }, bar)
+    UI.partnerBtn = UI.button({ Position = UDim2.fromOffset(94, 5), Size = UDim2.fromOffset(230, 28), BackgroundColor3 = T.input, TextXAlignment = Enum.TextXAlignment.Left, TextSize = 11, Text = "  Chọn người chơi trong server  v", _stroke = T.strokeLight }, bar)
+    UI.partnerBtn.TextTruncate = Enum.TextTruncate.AtEnd
     UI.button({ Position = UDim2.fromOffset(328, 5), Size = UDim2.fromOffset(42, 28), BackgroundColor3 = T.card, TextSize = 10, TextColor3 = T.accent2, Text = "TẢI", _stroke = T.stroke }, bar, function()
         Fn.refreshServerPlayers(false)
         UI.refreshAll()
@@ -2476,11 +2546,11 @@ function UI.buildPartnerBar()
     UI.partnerCountLbl = UI.mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.new(1, -66, 0, 0), Size = UDim2.fromOffset(58, 38), Font = Enum.Font.GothamBold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = T.dimText, Text = "0 online" }, bar)
 
     -- Dropdown overlay
-    UI.partnerDrop = UI.mk("Frame", { Name = "PartnerDropdown", Visible = false, Position = UDim2.fromOffset(108, 96), Size = UDim2.fromOffset(310, 250), BackgroundColor3 = T.surface, BorderSizePixel = 0, ZIndex = 80 }, UI.main)
+    UI.partnerDrop = UI.mk("Frame", { Name = "PartnerDropdown", Visible = false, Position = UDim2.fromOffset(108, 96), Size = UDim2.fromOffset(356, 250), BackgroundColor3 = T.surface, BorderSizePixel = 0, ZIndex = 80 }, UI.main)
     UI.corner(UI.partnerDrop, 10)
     UI.stroke(UI.partnerDrop, T.accent, 1.5, 0.15)
 
-    local sBox = UI.mk("TextBox", { Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 28), BackgroundColor3 = T.input, BorderSizePixel = 0, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = T.text, PlaceholderColor3 = T.dimText, PlaceholderText = "Tìm tên người chơi...", Text = "", ClearTextOnFocus = false, ZIndex = 81 }, UI.partnerDrop)
+    local sBox = UI.mk("TextBox", { Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 28), BackgroundColor3 = T.input, BorderSizePixel = 0, Font = Enum.Font.Gotham, TextSize = 12, TextColor3 = T.text, PlaceholderColor3 = T.dimText, PlaceholderText = "Tìm tên hoặc DisplayName...", Text = "", ClearTextOnFocus = false, ZIndex = 81 }, UI.partnerDrop)
     UI.corner(sBox, 7)
     UI.stroke(sBox, T.stroke, 1, 0.2)
     UI.mk("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, sBox)
@@ -2492,26 +2562,45 @@ function UI.buildPartnerBar()
         for _, c in ipairs(scroll:GetChildren()) do if c:IsA("GuiObject") then c:Destroy() end end
         local q, cnt = string.lower(sBox.Text or ""), 0
         for idx, p in ipairs(State.serverPlayers) do
-            if q == "" or string.lower(tostring(p.name)):find(q, 1, true) then
+            local uname, disp = p.username, p.displayName
+            if type(uname) ~= "string" or uname == "" or type(disp) ~= "string" or disp == "" then
+                uname, disp = Fn.resolvePlayerNames(p.id, p.name)
+                p.username, p.displayName = uname, disp
+            end
+            local matchName = string.lower(uname):find(q, 1, true)
+            local matchDisp = string.lower(disp):find(q, 1, true)
+            if q == "" or matchName or matchDisp then
                 cnt = cnt + 1
                 local isSel = (State.partnerId == p.id)
                 local tag = p.locked and " [KHÓA TRADE]" or (p.busy and " [ĐANG TRADE]" or "")
+                local label = Fn.formatPartnerDisplay(uname, disp)
                 local row = UI.button({
-                    LayoutOrder = idx, Size = UDim2.new(1, -4, 0, 32),
+                    LayoutOrder = idx, Size = UDim2.new(1, -4, 0, 44),
                     BackgroundColor3 = isSel and Color3.fromRGB(40, 34, 78) or T.card,
-                    TextXAlignment = Enum.TextXAlignment.Left, TextSize = 12,
-                    TextColor3 = p.locked and T.red or (p.busy and T.amber or T.text),
-                    Text = string.format("  %s  (Lv %d)%s", tostring(p.name), tonumber(p.level) or 0, tag),
+                    Text = "",
                     ZIndex = 82, _stroke = isSel and T.accent or T.stroke,
                 }, scroll, function()
-                    State.partnerId, State.partnerName = p.id, p.name
+                    State.partnerId, State.partnerName, State.partnerUsername, State.partnerDisplayName = p.id, p.name, uname, disp
                     State.dropdownOpen = false
                     UI.partnerDrop.Visible = false
-                    UI.partnerBtn.Text = string.format("  @%s (Lv %d)  v", tostring(p.name), tonumber(p.level) or 0)
-                    Fn.pushLog("Đã chọn đối phương: " .. tostring(p.name) .. " (ID " .. tostring(p.id) .. ")", "info")
+                    UI.partnerBtn.Text = "  " .. label .. "  v"
+                    Fn.pushLog("Đã chọn đối phương: " .. label .. " (ID " .. tostring(p.id) .. ")", "info")
                     UI.refreshAll()
                 end)
-                row.TextTruncate = Enum.TextTruncate.AtEnd
+                local topLbl = UI.mk("TextLabel", {
+                    BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -20, 0, 18),
+                    Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = p.locked and T.red or (p.busy and T.amber or T.text),
+                    Text = disp .. tag, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 83,
+                }, row)
+                local subLbl = UI.mk("TextLabel", {
+                    BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 22), Size = UDim2.new(1, -20, 0, 16),
+                    Font = Enum.Font.GothamSemibold, TextSize = 11, TextXAlignment = Enum.TextXAlignment.Left,
+                    TextColor3 = T.accent2,
+                    Text = string.format("@%s  •  Lv.%d", uname, tonumber(p.level) or 0),
+                    TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 83,
+                }, row)
+                local _ = topLbl and subLbl
             end
         end
         if cnt == 0 then
@@ -3266,7 +3355,7 @@ function UI.refreshAll()
     end
     UI.footerLbl.Text = string.format("Đã chọn:  Hero %d  •  Pet %d  •  Gear %d  •  Egg %d", counts.Hero, counts.Pet, counts.Gear, counts.Egg)
     UI.partnerCountLbl.Text = tostring(#State.serverPlayers) .. " online"
-    UI.partnerBtn.Text = State.partnerName and ("  @" .. tostring(State.partnerName) .. "  v") or "  Chọn người chơi trong server  v"
+    UI.partnerBtn.Text = (State.partnerUsername or State.partnerName) and ("  " .. Fn.formatPartnerDisplay(State.partnerUsername or State.partnerName, State.partnerDisplayName) .. "  v") or "  Chọn người chơi trong server  v"
 
     if UI.refreshStatus then UI.refreshStatus() end
     if State.activeTab == "Bulk" and UI.refreshBulk then
